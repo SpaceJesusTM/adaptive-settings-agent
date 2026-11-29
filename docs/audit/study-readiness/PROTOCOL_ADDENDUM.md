@@ -17,7 +17,20 @@ Applies to the November 23 one-participant protocol and the November 29 implemen
 
 Use the task text from the v1 protocol on screen. The configuration starts from the default scenario and the server verifies committed fixture values before Start. Dependencies copy values from immutable final snapshots. Copied history has local IDs linked to original attempt, snapshot, batch and event IDs. All attempt and Free Exploration workspaces have separate databases. B1's transferred evidence is limited to A1 values and participant manual history. Ask A1 and B1 priorities and reasons outside the assistant after timing.
 
-A missing completed prerequisite or missing volume history returns `dependency_missing`. Resolve it with a completed retry or use an experimenter override. Enter a completed prerequisite attempt ID from this study to select a different source. Enter `default` explicitly to proceed with the documented default scenario and the current task's standard seeds. Record the reason for the override. A default recovery override has no reconstructed volume history and is unscored. A retry creates a new workspace and keeps the prior attempt's records.
+A missing completed prerequisite or missing volume history returns `dependency_missing`. Resolve it with a completed retry or have the experimenter mark the task unavailable with a reason. The participant list treats `unavailable` as finished and opens the next task. The export records an unscored probe and the experimenter intervention. If an attempt was open, its snapshot and history remain available with status `abandoned`. B1 requires completed A1 evidence and can proceed after A2–A4 are unavailable or abandoned. A retry creates a new workspace and keeps the prior records. An experimenter can reopen an unavailable task by preparing a new attempt with a reason.
+
+An experimenter can enter a completed prerequisite attempt ID from this study to select a different source. Enter `default` explicitly when a default-based run is appropriate. The export labels the override and the default run starts without copied values or events.
+
+| Task | Documented default override |
+| --- | --- |
+| A1 | Fresh task with no dependency. Source overrides are rejected. |
+| A2 | Default VALORANT values followed by the eight A2 graphics seeds. |
+| A3 | Default VALORANT values followed by the four A3 starting controls. |
+| A4 | Default VALORANT including 80% Overall Volume. No volume history. Recovery remains unscored. |
+| B1 | Fresh CS2 with no transferred VALORANT settings or history. |
+| B2 | Default CS2 followed by the eight scored and seven additional B2 seeds. |
+| B3 | Default CS2 followed by the four B3 starting controls. |
+| B4 | Default CS2 including 80% Master Volume. No volume history. Recovery remains unscored. |
 
 ## Timing and condition delivery
 
@@ -34,7 +47,7 @@ Bring the Pilot Tasks and Measures tab into line with v1 by making these edits.
 1. Add the study landing, per-attempt isolation, server Start/Finish, retry, cap and experimenter workflow.
 2. Add A4 and B4 to the task and measure lists. Explain the A3/B3 pre-recovery scoring boundary and transfer of volume-only history.
 3. Replace the baseline History exposure with the approved baseline participant gating. Keep the facilitator inspection and intervention workflow.
-4. Document the A1→B1 and within-game snapshot dependencies, source selection, missing evidence, and default override.
+4. Document the A1→B1 and within-game snapshot dependencies, source selection, unavailable probes, and each default override.
 5. Replace task caps and capture instructions with the v1 table and workspace export. Include elapsed wall time, derived AI timing, raw drafts, notes, and participant and attempt join IDs.
 6. Attach the task-indexed worksheet and align the session sequence with the pre/post, navigation probe, and interview schedule.
 

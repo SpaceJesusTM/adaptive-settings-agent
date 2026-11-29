@@ -16,7 +16,7 @@ from ..services import Services, build_services
 from . import repository
 from .fixtures import (MANUAL_SOURCES, RECOVERY_SOURCES, capture_final, changes_between, initialize,
                        load_definitions)
-from .repository import StudyRepository, record_event, stamp, unpack_snapshot
+from .repository import StudyRepository, record_event, stamp, unpack_snapshot, unpack_unavailability
 from .scoring import score_attempt
 
 WORKSPACE_HEADER = "X-GamePlan-Workspace"
@@ -159,11 +159,17 @@ class WorkspaceManager:
         view = dict(studyId=study_id, participantId=study["participant_id"], protocolVersion=study["protocol_version"],
                     createdAt=study["created_at"], freeWorkspaceId=f"free:{study_id}", tasks=[])
         attempts = self.repo.rows("SELECT * FROM attempts WHERE study_id = ? ORDER BY rowid", (study_id,))
+        unavailable_tasks = {row["task_id"] for row in self.repo.rows(
+            "SELECT task_id FROM task_unavailability WHERE study_id = ? AND cleared_at IS NULL", (study_id,)
+        )}
         for task in self.tasks.values():
             matching = [a for a in attempts if a["task_id"] == task["taskId"]]
             views = [self.attempt_view(a, experimenter=experimenter) for a in matching]
+            status = matching[-1]["status"] if matching else "not_started"
+            if task["taskId"] in unavailable_tasks:
+                status = "unavailable"
             view["tasks"].append(dict(taskId=task["taskId"], order=task["order"], name=task["name"],
-                                      status=matching[-1]["status"] if matching else "not_started", attempts=views,
+                                      status=status, attempts=views,
                                       currentAttemptId=matching[-1]["attempt_id"] if matching else None))
         return view
 
@@ -238,14 +244,53 @@ class WorkspaceManager:
             for event_id in loads(row["payload_json"]).get("changeEventIds", [])
         }
 
+    def _latest_attempt(self, study_id, task_id):
+        return self.repo.row(
+            "SELECT * FROM attempts WHERE study_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1", (study_id, task_id)
+        )
+
+    def _active_unavailability(self, study_id, task_id):
+        return self.repo.row(
+            "SELECT * FROM task_unavailability WHERE study_id = ? AND task_id = ? AND cleared_at IS NULL",
+            (study_id, task_id),
+        )
+
+    async def mark_unavailable(self, study_id, task_id, reason):
+        task = self.task(task_id)
+        previous = self._active_unavailability(study_id, task_id)
+        if previous:
+            return unpack_unavailability(previous)
+        current = self._latest_attempt(study_id, task_id)
+        if current and current["status"] in {"completed", "timed_out"}:
+            raise Conflict("This task already has a finished outcome.", code="task_already_finished")
+        workspace = (Workspace.from_attempt(current) if current else
+                     Workspace(study_id, task_id=task_id, game=task["game"], condition=task["condition"]))
+        if current and current["status"] in OPEN:
+            current = await self.finish(workspace, "experimenter_stop", "experimenter", None)
+            if current["status"] == "timed_out":
+                raise Conflict("This task already has a finished outcome.", code="task_already_finished")
+        marker = new_id("unavailable")
+        with self.repo.connect(write=True) as conn:
+            row = conn.execute(
+                "INSERT INTO task_unavailability(unavailability_id, study_id, task_id, prior_attempt_id, recorded_at, reason) "
+                "VALUES (?,?,?,?,?,?) RETURNING *",
+                (marker, study_id, task_id, workspace.attempt_id, stamp(), reason),
+            ).fetchone()
+            record_event(conn, workspace, event_type="intervention", actor="experimenter", source="lifecycle",
+                         ts=row["recorded_at"], correlation_id=marker,
+                         payload={"kind": "task_unavailable", "reason": reason})
+        return unpack_unavailability(row)
+
     async def prepare(self, study_id, task_id, *, reason, override, actor):
         task = self.task(task_id)
         rules = self.rubric["tasks"][task_id]
         if override and actor != "experimenter":
             raise ExperimenterRequired("Selecting a prerequisite override requires experimenter mode.")
-        current = self.repo.row(
-            "SELECT * FROM attempts WHERE study_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1", (study_id, task_id)
-        )
+        unavailable = self._active_unavailability(study_id, task_id)
+        if unavailable and (actor != "experimenter" or not reason):
+            raise Conflict("This task is unavailable right now. Ask the experimenter for help.",
+                           code="task_unavailable")
+        current = self._latest_attempt(study_id, task_id)
         if current and not reason:
             if override:
                 raise Invalid("An override on an existing task attempt requires a restart reason.")
@@ -287,6 +332,11 @@ class WorkspaceManager:
             snapshot_id = new_id("snap")
             conn.execute("INSERT INTO snapshots VALUES (?,?,'initial',?,?,?,'[]')",
                          (snapshot_id, workspace.id, at, dumps(values), cursor))
+            if unavailable:
+                marker = unavailable["unavailability_id"]
+                conn.execute("UPDATE task_unavailability SET cleared_at=? WHERE unavailability_id=?", (at, marker))
+                record_event(conn, workspace, event_type="intervention", actor=actor, source="lifecycle", ts=at,
+                             correlation_id=marker, payload={"kind": "task_reopened", "reason": reason})
             record_event(conn, workspace, event_type="attempt_prepared", actor=actor, source="lifecycle", ts=at,
                          payload={"restartReason": reason, "replacesAttemptId": current["attempt_id"] if current else None})
             record_event(conn, workspace, event_type="fixture_initialized", actor="system", source="study_fixture", ts=at,

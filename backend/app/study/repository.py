@@ -91,7 +91,18 @@ CREATE TABLE IF NOT EXISTS assessments (
     instrument TEXT NOT NULL,
     responses_json TEXT NOT NULL
 );
-PRAGMA user_version = 1;
+CREATE TABLE IF NOT EXISTS task_unavailability (
+    unavailability_id TEXT PRIMARY KEY,
+    study_id TEXT NOT NULL REFERENCES studies(study_id),
+    task_id TEXT NOT NULL,
+    prior_attempt_id TEXT REFERENCES attempts(attempt_id),
+    recorded_at TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    cleared_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_unavailability_per_task
+    ON task_unavailability(study_id, task_id) WHERE cleared_at IS NULL;
+PRAGMA user_version = 2;
 """
 
 
@@ -123,6 +134,12 @@ def unpack_snapshot(row):
     return dict(snapshotId=row["snapshot_id"], attemptId=row["attempt_id"], phase=row["phase"],
                 capturedAt=row["captured_at"], values=loads(row["values_json"]),
                 changeRowId=row["change_rowid"], pendingDrafts=loads(row["pending_drafts_json"]))
+
+
+def unpack_unavailability(row):
+    return dict(studyId=row["study_id"], taskId=row["task_id"], status="unavailable",
+                unavailabilityId=row["unavailability_id"], recordedAt=row["recorded_at"],
+                reason=row["reason"], priorAttemptId=row["prior_attempt_id"])
 
 
 class StudyRepository:

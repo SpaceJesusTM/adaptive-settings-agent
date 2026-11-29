@@ -34,6 +34,10 @@ class Prepare(BaseModel):
     sourceAttemptOverride: Identifier | bool | None = None
 
 
+class MarkUnavailable(BaseModel):
+    reason: Text
+
+
 class Start(BaseModel):
     clientWindowId: Identifier
 
@@ -118,6 +122,16 @@ async def prepare_attempt(studyId: str, taskId: str, request: Request, body: Pre
         await manager.expire_study(studyId)
         row = await manager.prepare(studyId, taskId, reason=body.reason, override=override, actor=actor)
         return manager.attempt_view(row, experimenter=actor == "experimenter", dependency=True)
+
+
+@router.post("/studies/{studyId}/tasks/{taskId}/unavailable")
+async def mark_unavailable(studyId: str, taskId: str, body: MarkUnavailable, request: Request):
+    require_experimenter(request)
+    manager = _manager(request)
+    manager.study(studyId)
+    async with manager.lock(Workspace(studyId)):
+        await manager.expire_study(studyId)
+        return await manager.mark_unavailable(studyId, taskId, body.reason)
 
 
 @router.post("/attempts/{attemptId}/start")

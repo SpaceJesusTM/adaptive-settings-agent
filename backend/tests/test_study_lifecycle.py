@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timedelta
+from threading import Barrier
 
 import pytest
 from fastapi.testclient import TestClient
@@ -377,23 +378,30 @@ def test_two_windows_share_start_and_finish_and_experimenter_can_use_history(api
     attempt = ok(prepare(api, study, "A1"))
     path = attempt_path(attempt)
 
-    def submit(action, window_id):
+    def repeat(action, window_id, ready):
         body = {"clientWindowId": window_id}
         if action == "finish":
             body["reason"] = "declared"
-        return ok(api.post(f"{path}/{action}", json=body))
+        ready.wait(timeout=5)
+        return [ok(api.post(f"{path}/{action}", json=body)) for _ in range(4)]
+
+    def both_windows(pool, action):
+        ready = Barrier(2)
+        results = pool.map(lambda window_id: repeat(action, window_id, ready), ["first", "second"])
+        return [result for window in results for result in window]
 
     with ThreadPoolExecutor(max_workers=2) as pool:
-        started = list(pool.map(lambda window_id: submit("start", window_id), ["first", "second"]))
-        assert started[0]["startedAt"] == started[1]["startedAt"]
-        assert started[0]["deadlineAt"] == started[1]["deadlineAt"]
+        started = both_windows(pool, "start")
+        assert len({(result["startedAt"], result["deadlineAt"]) for result in started}) == 1
+        assert all(result["status"] == "in_progress" for result in started)
         change = edit(api, attempt, "valorant", SENS, 0.82)
         batch = change["batchId"]
         headers = workspace(attempt, experimenter=True)
         ok(api.post(f"/api/history/{batch}/undo", json={}, headers=headers))
         ok(api.post(f"/api/history/{batch}/restage", headers=headers))
-        stopped = list(pool.map(lambda window_id: submit("finish", window_id), ["first", "second"]))
-        assert stopped[0]["finishedAt"] == stopped[1]["finishedAt"]
+        stopped = both_windows(pool, "finish")
+        assert len({result["finishedAt"] for result in stopped}) == 1
+        assert all(result["status"] == "completed" for result in stopped)
 
     data = export(api, study)
     assert [e["type"] for e in data["events"]].count("attempt_started") == 1
@@ -421,3 +429,126 @@ def test_audit_respects_chat_history_setting(settings, connected_ollama):
         assert data["attemptDatabases"][b1["attemptId"]]["chat_messages"] == []
         chat_audit = [loads(row["payload_json"]) for row in data["events"] if row["source"] == "api"]
         assert next(row["body"] for row in chat_audit if row["route"] == "/api/chat") == {"game": "cs2"}
+
+
+def test_missing_recovery_can_be_marked_unavailable_without_an_attempt(api):
+    study = create(api)
+    study_path = f"{STUDIES}/{study['studyId']}"
+    a1 = ok(prepare(api, study, "A1"))
+    start(api, a1)
+    edit(api, a1, "valorant", SENS, 0.4)
+    finish(api, a1)
+    for task_id in ("A2", "A3"):
+        attempt = ok(prepare(api, study, task_id))
+        start(api, attempt)
+        finish(api, attempt)
+
+    assert prepare(api, study, "A4").json()["error"] == "dependency_missing"
+    path = f"{study_path}/tasks/A4/unavailable"
+    reason = "No Overall Volume change in the exact task."
+    assert api.post(path, json={"reason": reason}).status_code == 403
+    assert api.post(path, headers=EXP, json={"reason": "  "}).status_code == 422
+    recorded = ok(api.post(path, headers=EXP, json={"reason": reason}))
+    assert recorded == {"studyId": study["studyId"], "taskId": "A4", "status": "unavailable",
+                        "unavailabilityId": recorded["unavailabilityId"], "recordedAt": recorded["recordedAt"],
+                        "reason": reason, "priorAttemptId": None}
+    assert ok(api.post(path, headers=EXP, json={"reason": reason})) == recorded
+    public = ok(api.get(study_path))
+    a4 = next(t for t in public["tasks"] if t["taskId"] == "A4")
+    assert a4["status"] == "unavailable" and a4["currentAttemptId"] is None and a4["attempts"] == []
+    assert reason not in str(public)
+    assert prepare(api, study, "A4").json()["error"] == "task_unavailable"
+    b1 = ok(prepare(api, study, "B1"))
+    assert b1["dependency"]["sourceAttemptIds"] == [a1["attemptId"]]
+
+    data = export(api, study)
+    assert data["unavailableTasks"] == [{**recorded, "clearedAt": None}]
+    score = next(s for s in data["scores"] if s["taskId"] == "A4")
+    assert score["attemptId"] is None and score["scored"] is False
+    assert score["status"] == "unavailable" and score["reason"] == "probe_unavailable"
+    assert "success" not in score and "finalPoints" not in score
+    interventions = [row for row in data["events"] if row["correlation_id"] == recorded["unavailabilityId"]]
+    assert len(interventions) == 1 and interventions[0]["type"] == "intervention"
+    assert interventions[0]["actor"] == "experimenter"
+    assert loads(interventions[0]["payload_json"])["kind"] == "task_unavailable"
+    csv_result = api.get(study_path + "/export.csv?table=scores", headers=EXP)
+    csv_score = next(s for s in csv.DictReader(io.StringIO(csv_result.text)) if s["taskId"] == "A4")
+    assert csv_score["status"] == "unavailable" and csv_score["finalPoints"] == ""
+    assert api.post(f"{study_path}/tasks/A3/unavailable", headers=EXP, json={"reason": reason}).status_code == 409
+
+    reopened = ok(prepare(api, study, "A4", {"reason": "Run a default demo", "sourceAttemptOverride": "default"}, EXP))
+    assert reopened["status"] == "prepared"
+    after = export(api, study)
+    assert after["unavailableTasks"][0]["clearedAt"]
+    assert not any(s["status"] == "unavailable" for s in after["scores"])
+
+
+def test_b1_depends_only_on_a1_when_intervening_tasks_are_unavailable_or_abandoned(api):
+    study = create(api)
+    a1 = ok(prepare(api, study, "A1"))
+    start(api, a1)
+    edit(api, a1, "valorant", SENS, 0.45)
+    finish(api, a1)
+    a2 = ok(prepare(api, study, "A2"))
+    start(api, a2)
+    a3 = ok(prepare(api, study, "A3", {"reason": "Demo", "sourceAttemptOverride": "default"}, EXP))
+    start(api, a3)
+    finish(api, a3, "abandoned")
+
+    def unavailable(task_id):
+        return ok(api.post(f"{STUDIES}/{study['studyId']}/tasks/{task_id}/unavailable",
+                           headers=EXP, json={"reason": "Not administered in this test"}))
+
+    assert unavailable("A2")["priorAttemptId"] == a2["attemptId"]
+    assert unavailable("A4")["priorAttemptId"] is None
+    assert ok(api.get(attempt_path(a2)))["status"] == "abandoned"
+    view = ok(api.get(f"{STUDIES}/{study['studyId']}"))
+    assert [task["status"] for task in view["tasks"][:4]] == ["completed", "unavailable", "abandoned", "unavailable"]
+    b1 = ok(prepare(api, study, "B1"))
+    assert b1["dependency"]["sourceAttemptIds"] == [a1["attemptId"]]
+    assert get_values(api, "valorant", workspace(b1, experimenter=True))[SENS]["value"] == 0.45
+
+
+def test_export_reports_merged_and_quiet_ai_pending_time(api, study_app, monkeypatch):
+    base = datetime.fromisoformat(now_iso())
+    clock = [base]
+    monkeypatch.setattr(repository, "clock", lambda: clock[0])
+
+    def time_at(seconds):
+        return repository.stamp(base + timedelta(seconds=seconds))
+
+    study = create(api)
+    a1 = ok(prepare(api, study, "A1"))
+    start(api, a1)
+    finish(api, a1)
+    b1 = ok(prepare(api, study, "B1"))
+    clock[0] = base + timedelta(seconds=1)
+    start(api, b1)
+    manager = study_app.state.workspaces
+    services = manager.services(manager.workspace(b1["workspaceId"]))
+    with closing(services.store.connect()) as conn:
+        conn.executemany(
+            "INSERT INTO agent_runs(id, game, status, mode, started_at, finished_at) VALUES (?, 'cs2', 'completed', 'local', ?, ?)",
+            [(f"rehearsal-{left}", time_at(left), time_at(right)) for left, right in [(1, 7), (4, 10), (11, 15)]],
+        )
+
+    clock[0] = base + timedelta(seconds=8)
+    ok(api.post("/api/study/events", headers=workspace(b1), json={"events": [{
+        "clientEventId": "navigation-during-ai", "workspaceId": b1["workspaceId"], "clientTs": time_at(4),
+        "type": "menu_navigated", "payload": {"tabId": "audio"},
+    }]}))
+    clock[0] = base + timedelta(seconds=9)
+    ok(api.get("/api/games/cs2/search?q=volume", headers=workspace(b1)))
+    clock[0] = base + timedelta(seconds=13)
+    ok(api.get("/api/games/cs2/search?q=volume", headers=workspace(b1, experimenter=True)))
+    clock[0] = base + timedelta(seconds=20)
+    finish(api, b1)
+    view = next(a for a in export(api, study)["attempts"] if a["taskId"] == "B1")
+    timing = view["aiTiming"]
+    assert timing["derived"] is True
+    assert timing["aiPendingMs"] == 13000
+    assert timing["aiPendingWithoutParticipantEventsMs"] == 4000
+    assert [i["participantEventCount"] for i in timing["intervals"]] == [2, 0]
+    csv_result = api.get(f"{STUDIES}/{study['studyId']}/export.csv?table=attempts", headers=EXP)
+    csv_attempt = next(a for a in csv.DictReader(io.StringIO(csv_result.text)) if a["taskId"] == "B1")
+    assert csv_attempt["aiPendingMs"] == "13000" and csv_attempt["aiPendingWithoutParticipantEventsMs"] == "4000"

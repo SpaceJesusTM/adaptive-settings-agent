@@ -9,7 +9,7 @@ from datetime import datetime
 from ..domain.db import loads
 from ..domain.scenarios import ALL_TABLES
 from ..domain.values import values_equal
-from .repository import stamp, unpack_snapshot
+from .repository import stamp, unpack_snapshot, unpack_unavailability
 from .workspaces import Workspace
 
 CSV_FIELDS = {
@@ -19,7 +19,8 @@ CSV_FIELDS = {
     "events": ("seq", "event_id", "ts_utc", "study_id", "task_id", "attempt_id", "workspace_id", "client_window_id",
                "game", "condition", "actor", "source", "type", "correlation_id", "setting_id", "before_json",
                "after_json", "payload_json", "client_ts", "client_event_id"),
-    "scores": ("attemptId", "studyId", "taskId", "rubricVersion", "kind", "scored", "reason", "maxPoints",
+    "scores": ("attemptId", "studyId", "taskId", "rubricVersion", "kind", "status", "scored", "reason",
+               "unavailabilityId", "maxPoints",
                "initialPoints", "finalPoints", "initialPercent", "finalPercent", "pointGain", "initialFullCount",
                "initialPartialCount", "fullCount",
                "partialCount", "success", "method", "criteria", "finalChanges", "protectedSettingViolations",
@@ -139,14 +140,25 @@ def export_study(manager, study_id):
         )]
         scores = [
             {"attemptId": r["attempt_id"], "studyId": study_id, "taskId": r["task_id"],
-             "rubricVersion": r["rubric_version"], **loads(r["score_json"])}
+             "rubricVersion": r["rubric_version"], "status": r["status"], **loads(r["score_json"])}
             for r in conn.execute(
-                "SELECT s.*, a.task_id FROM scores s JOIN attempts a USING (attempt_id) WHERE a.study_id=? "
+                "SELECT s.*, a.task_id, a.status FROM scores s JOIN attempts a USING (attempt_id) WHERE a.study_id=? "
                 "ORDER BY s.rowid", params
             )
         ]
+        unavailability = [
+            {**unpack_unavailability(r), "clearedAt": r["cleared_at"]}
+            for r in conn.execute("SELECT * FROM task_unavailability WHERE study_id=? ORDER BY rowid", params)
+        ]
         notes = [dict(r) for r in conn.execute("SELECT * FROM notes WHERE study_id=? ORDER BY rowid", params)]
         assessments = [dict(r) for r in conn.execute("SELECT * FROM assessments WHERE study_id=? ORDER BY rowid", params)]
+    scores.extend(
+        {"attemptId": None, "studyId": study_id, "taskId": decision["taskId"],
+         "rubricVersion": manager.rubric["version"], "kind": manager.task(decision["taskId"])["kind"],
+         "status": "unavailable", "scored": False, "reason": "probe_unavailable",
+         "unavailabilityId": decision["unavailabilityId"]}
+        for decision in unavailability if decision["clearedAt"] is None
+    )
     for assessment in assessments:
         assessment["responses"] = loads(assessment.pop("responses_json"))
 
@@ -187,6 +199,7 @@ def export_study(manager, study_id):
                   "protocolVersion": study["protocol_version"], "createdAt": study["created_at"],
                   "freeWorkspaceId": free_workspace.id},
         "attempts": attempt_views, "dependencies": dependencies, "snapshots": snapshots, "scores": scores,
+        "unavailableTasks": unavailability,
         "events": events, "attemptDatabases": databases, "notes": notes, "assessments": assessments,
         "freeWorkspaceDatabase": _workspace_tables(manager, free_workspace, None) if free_path.is_file() else None,
         "validation": {"reconstruction": validation},
