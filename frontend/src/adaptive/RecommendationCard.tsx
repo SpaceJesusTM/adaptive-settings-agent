@@ -77,8 +77,11 @@ export function RecommendationCard({
   const expanded = open ?? localOpen;
   const toggle = () => (onToggle ? onToggle(!expanded) : setLocalOpen(!expanded));
   const [showWhy, setShowWhy] = useState(false);
-  // `why` already states the evidence in one sentence, so the evidence list lives behind "Why this?" instead of above it.
-  const whyExtras = Boolean(card.dimensionLabel) || card.basedOn.length > 0 || (diagnostics && Boolean(card.whyOrigin));
+  const reason = card.why.toLowerCase();
+  const evidence = [...new Set(card.basedOn)].filter((basis) => basis.trim() && !reason.includes(basis.toLowerCase()));
+  const inlineBasis = evidence.slice(0, 2);
+  const additionalBasis = evidence.slice(2);
+  const whyExtras = Boolean(card.dimensionLabel) || additionalBasis.length > 0 || (diagnostics && Boolean(card.whyOrigin));
   const resolved = card.state !== "suggested" && card.state !== "changed";
   const inspectOnly = card.kind === "inspect";
   const stateLabel =
@@ -121,6 +124,7 @@ export function RecommendationCard({
           Why suggested now {diagnostics && card.whyOrigin ? <span className="rec-origin-chip">{card.whyOrigin}</span> : null}
         </span>
         <p>{card.why}</p>
+        {inlineBasis.length ? <p className="rec-basis">Based on {inlineBasis.join("; ")}</p> : null}
       </div>
       <button type="button" className="rec-more" aria-expanded={expanded} onClick={toggle}>
         {expanded ? "Hide details" : "Details"}
@@ -148,7 +152,7 @@ export function RecommendationCard({
           <span className="layer-label">Why this appeared</span>
           <ul>
             {card.dimensionLabel ? <li>Focus: <strong>{card.dimensionLabel}</strong></li> : null}
-            {card.basedOn.map((b) => <li key={b}>Evidence: {b}</li>)}
+            {additionalBasis.map((basis) => <li key={basis}>{basis}</li>)}
             {diagnostics && card.whyOrigin ? <li>Origin: {card.whyOrigin}</li> : null}
           </ul>
         </div>

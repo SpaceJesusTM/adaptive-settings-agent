@@ -249,20 +249,35 @@ const card: CardModel = {
 };
 
 describe("recommendation card", () => {
-  it("leads with the change and one-sentence why, keeps evidence behind Why this?, and opens Details on demand", async () => {
+  it("leads with the change, one-sentence why and its personal basis, and opens Details on demand", async () => {
     render(<RecommendationCard card={card} onShow={() => undefined} onStage={() => undefined} />);
     expect(screen.getByText("You asked for clearer edges.")).toBeInTheDocument();
-    expect(screen.queryByText(/you chose MSAA in VALORANT/)).toBeNull();
+    expect(screen.getAllByText(/you chose MSAA in VALORANT/)).toHaveLength(1);
     expect(screen.queryByText(/options differ between games/)).toBeNull();
     expect(screen.queryByText("Smooths jagged edges.")).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Details" }));
     expect(screen.getByText("Smooths jagged edges.")).toBeInTheDocument();
     expect(screen.getByText("Costs GPU time.")).toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Why this?" }));
-    // The evidence appears once, with the focus, and without the "nothing changes automatically" boilerplate.
     expect(screen.getAllByText(/you chose MSAA in VALORANT/)).toHaveLength(1);
     expect(screen.queryByText(/Nothing changes automatically/)).toBeNull();
     expect(screen.getAllByRole("button", { name: "Show in settings" })).toHaveLength(1);
+  });
+
+  it("shows the leading evidence once and keeps the rest available", async () => {
+    render(<RecommendationCard card={{
+      ...card,
+      why: "You asked for clearer edges.",
+      basedOn: ["you asked for clearer edges", ...card.basedOn, ...card.basedOn,
+        "you raised Texture Quality", "you inspected Texture Filtering"],
+      dimensionLabel: null,
+    }} onShow={() => undefined} />);
+    expect(screen.getAllByText(/you asked for clearer edges/i)).toHaveLength(1);
+    expect(screen.getAllByText(/you chose MSAA in VALORANT/)).toHaveLength(1);
+    expect(screen.getByText(/you raised Texture Quality/)).toBeInTheDocument();
+    expect(screen.queryByText("you inspected Texture Filtering")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Why this?" }));
+    expect(screen.getByText("you inspected Texture Filtering")).toBeInTheDocument();
   });
 
   it("hides origin and verification diagnostics from participants and shows them to the experimenter", async () => {
