@@ -426,8 +426,11 @@ def verify(export, db_root, root):
             seen_values[sid] = prior + [new]
         actual_score = score(task, rules, initial["values"], values, changes, catalogs[game][1], actors, batches, target)
         official = platform_scores[aid]
+        # Compare only the fields this verifier computes; the platform may add attribution
+        # annotations (e.g. changedBy, experimenterAssisted) that do not affect the score.
         score_diffs = {k: {"independent": v, "platform": official.get(k)}
-                       for k, v in actual_score.items() if k != "nonTargetCommits" and official.get(k) != v}
+                       for k, v in actual_score.items()
+                       if k != "nonTargetCommits" and project_onto(official.get(k), v) != v}
         export_score_body = {k: v for k, v in official.items()
                              if k not in {"attemptId", "studyId", "taskId", "rubricVersion", "status"}}
         if score_diffs or (study and disk_scores.get(aid) != export_score_body):
@@ -494,6 +497,15 @@ def verify(export, db_root, root):
             "freeExperimenterEvents": [e for e in grouped[None] if e["actor"] == "experimenter"],
             "studyNotes": export["notes"],
             "assessments": export["assessments"], "errors": problems}
+
+
+def project_onto(value, reference):
+    """Restrict `value` to the keys present in `reference`, recursively through lists and dicts."""
+    if isinstance(reference, dict) and isinstance(value, dict):
+        return {k: project_onto(value.get(k), v) for k, v in reference.items()}
+    if isinstance(reference, list) and isinstance(value, list) and len(reference) == len(value):
+        return [project_onto(v, r) for v, r in zip(value, reference)]
+    return value
 
 
 def differing_tables(exported, disk):
