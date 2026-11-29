@@ -27,7 +27,7 @@ _HARD_WORDS = re.compile(r"\b(?:keep|leave|preserve|alone|unchanged|avoid|never|
 
 
 _EXACT_REQUEST = re.compile(
-    r"\b(?:set|put|change|switch|adjust|display|restore|revert|return|want|like|should be|"
+    r"\b(?:set|put|change|switch|adjust|display|restore|revert|return|go back|undo|turn|enable|disable|make|want|like|should be|"
     r"i need|needs? to (?:be|read)|can you (?:make|show)|could you (?:make|show)|would you (?:make|show))\b",
     re.I,
 )
@@ -43,6 +43,12 @@ _NEGATIVE_ACTION = re.compile(
 )
 _CONTRAST_SPLIT = re.compile(
     r"(?:,\s*|\s+)(?:rather than|instead of|as opposed to|not(?:\s+(?:at|to|as|on))?)\b",
+    re.I,
+)
+_MENU_WORDS = re.compile(
+    r"\b(?:settings?|config\w*|set ?up|graphics|video|audio|sound|hear\w*|fps|frame\w*|performance|visuals?|visib\w*|"
+    r"latency|lag|input|sensitivity|aim|crosshair|hud|radar|minimap|keybind\w*|binds?|controls?|keys?|menu|tweak|"
+    r"adjust\w*|change|optimi[sz]e|in[- ]game|game ?play|smooth\w*|stutter\w*|look\w*|see|clarity|competitive)\b",
     re.I,
 )
 _NUMERIC_QUOTE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:%|percent))?$", re.I)
@@ -99,7 +105,8 @@ async def interpret(model, trace, game: str, message: str, history: list[str], c
         "Prior messages are context only. Do not invent a desired value, prior value or new preference. "
         "For literal requested changes use action exact and include every explicit item, including manual settings. "
         "Use only the supplied IDs. Copy the setting phrase and value words from the clause; leave value_quote "
-        "empty for restore. For broad improvements use recommend and only return goal dimensions and scope. "
+        "empty for restore. A request to return a control to an earlier or previous value is exact with operation "
+        "restore; never invent the earlier value. For broad improvements use recommend and only return goal dimensions and scope. "
         "Keep ordinary, competitive (performance with visibility), max_fps, max_fidelity, and balanced distinct. "
         "Only use an extreme strength when the player explicitly requests an extreme. "
         "Record applicable constraints and direction between games. Empty lists mean nothing is missing."
@@ -173,6 +180,10 @@ def model_exact_actions(store, game, message, parsed, clauses, control_ids, cand
             setting_quote = evidence_span(aff, action.setting_quote, minimum=3)
             raw = action.value_quote.strip().rstrip(".!?")
             value = evidence_span(aff, raw, minimum=1)
+            if value and action.operation == "set" and re.fullmatch(
+                r"(?:turn(?:ed)?\s+)?(?:on|off)|enabled?|disabled?", value, re.I,
+            ):
+                value = ""
             if not value and action.operation == "set":
                 value = equivalent_value_quote(setting, aff, raw)
             if not setting_quote and exact_alias_ids(game, aff) == {setting.id}:
@@ -191,8 +202,8 @@ def model_exact_actions(store, game, message, parsed, clauses, control_ids, cand
             unknown.append(setting_quote)
             continue
         if action.operation == "restore" and not (
-            re.search(r"\b(?:restore|revert|return|back)\b", aff, re.I)
-            and re.search(r"\b(?:previous|before|earlier)\b", aff, re.I)
+            re.search(r"\b(?:restore|revert|return|back|undo)\b", aff, re.I)
+            and re.search(r"\b(?:previous|before|earlier|last|latest)\b", aff, re.I)
         ):
             unknown.append(setting_quote)
             continue
@@ -275,6 +286,9 @@ def apply_interpretation(store, game, message, objective, scope, protected, pars
         return objective, scope, protected, AssistantDraft(
             intent="clarify", reply="Which setting or settings should stay unchanged?",
         )
+    if parsed.action == "recommend" and not (grounded_dims or _MENU_WORDS.search(message) or named_controls(store, game, message)):
+        # Nothing in the turn refers to the in-game menu, so a model-inferred goal must not stage settings.
+        return objective, replace(scope, scope="explain_only", max_recs=0, auto_stage=False), protected, None
     if parsed.action == "recommend" and clause and dims:
         # Direct detection wins when the current turn makes a literal trade-off or extreme intensity explicit.
         strength_text = objective.text if objective.explicit else clause

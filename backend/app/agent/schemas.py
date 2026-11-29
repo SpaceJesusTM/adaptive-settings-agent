@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 DimensionLit = Literal[
     "performance", "input_latency", "visibility", "visual_quality", "audio_awareness",
@@ -71,6 +71,10 @@ class AssistantDraft(BaseModel):
         description="Unambiguous explicit memory/preference instructions requested by the user (empty on speculative/question turns).",
     )
     clarifying_question: Optional[str] = None
+    # Catalogue-resolved targets of an exact request, kept out of the model schema for later status follow-ups.
+    _exact_targets: list = PrivateAttr(default_factory=list)
+    # Keybinds the player assigned explicitly; staged like grounded transfers, with collision checks.
+    _explicit_keybinds: list = PrivateAttr(default_factory=list)
 
 
 class BatchDraft(BaseModel):

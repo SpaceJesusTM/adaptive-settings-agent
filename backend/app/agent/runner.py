@@ -14,7 +14,7 @@ from typing import Any, Callable, Optional
 import httpx
 from ollama import ResponseError
 
-from .exact import exact_draft
+from .exact import exact_draft, task_status_draft
 from .explain import comparison_draft, pending_status_draft
 from .objective import interpret_objective, preference_removal, protected_setting_ids, quoted_as_example
 from .schemas import AssistantDraft, DraftRecommendation
@@ -267,6 +267,7 @@ class AgentRunner:
             else:
                 direct_draft = (
                     exact_draft(self.store, game, message)
+                    or task_status_draft(self.store, game, message)
                     or pending_status_draft(self.store, game, message)
                     or (comparison_draft(self.store, game, message)
                         if self.settings.agent_reasoning_mode != "semantic" else None)
@@ -767,7 +768,8 @@ class AgentRunner:
                             run_id=handle.run_id,
                             title=title,
                             items=staged_items,
-                            plan=plan_meta,
+                            plan={**plan_meta, "explicitKeybinds": result["explicitKeybinds"]}
+                            if result.get("explicitKeybinds") else plan_meta,
                         )
                         result["stagedProposalId"] = staged["proposalId"]
                         result["stagedCount"] = staged["stagedCount"]

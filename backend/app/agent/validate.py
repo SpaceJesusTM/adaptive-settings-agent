@@ -41,6 +41,30 @@ PLAYER_ACTION_RE = re.compile(
     r"\byou(?:['’]ve| have)? (?:previously |already |just )?(?:adjusted|changed|applied|enabled|disabled|turned)\b", re.I,
 )
 
+_NO_HISTORY_CLAIM = re.compile(
+    r"\b(?:do not|don['’]t|cannot|can['’]t|unable to|no)\b[^.!?]{0,60}\b(?:access|see|view|know|record|information)\w*"
+    r"[^.!?]{0,60}\b(?:histor\w*|previous (?:value|setting|session)s?|earlier values?|before)\b", re.I,
+)
+_INCLUDED_CLAIM = re.compile(r"\b(?:staged|included|including|carried (?:over|across)|transferred|prepared|added)\b", re.I)
+_KEYBIND_WORDS = re.compile(r"\b(?:key ?binds?|key ?bindings?|binds?|bindings?|keys)\b", re.I)
+
+
+def _keybind_substitute(store, game: str, setting, message: str):
+    """Return the key binding the player named when a draft offers a different control sharing its word."""
+    if setting.controlType == "keybind" or not _KEYBIND_WORDS.search(message or ""):
+        return None
+    if any(named.id == setting.id for named in named_controls(store, game, message)):
+        return None
+    words = set(re.findall(r"[a-z]+", setting.exactLabel.lower()))
+    asked = set(re.findall(r"[a-z]+", (message or "").lower()))
+    for other in store.registry.settings(game):
+        if other.controlType != "keybind":
+            continue
+        shared = words & set(re.findall(r"[a-z]+", other.exactLabel.lower())) & asked
+        if any(len(w) >= 4 for w in shared):
+            return other
+    return None
+_STAGING_CLAIM = re.compile(r"\b(?:staged|prepared|ready for (?:your )?(?:review|application)|added (?:it|them|these) to Changes)\b", re.I)
 
 def _clean(text: Optional[str], limit: int) -> str:
     t = URL_RE.sub("", text or "")
@@ -136,12 +160,18 @@ def validate_draft(
             filtered.append({**base, "kind": "duplicate", "reason": f"{s.exactLabel} was suggested twice."})
             continue
         seen.add(s.id)
+        if (substitute := _keybind_substitute(store, game, s, message)) is not None:
+            filtered.append({**base, "settingId": s.id, "kind": "lexical_substitute",
+                             "reason": f"You asked about the {substitute.exactLabel} key binding, not {s.exactLabel}."})
+            continue
         if scope_plan is not None and not scope_allows_setting(scope_plan, s):
             filtered.append({**base, "settingId": s.id, "kind": "outside_requested_scope",
                              "reason": f"{s.exactLabel} is outside the requested graphics and frame-pacing scope."})
             continue
         transfer = (grounded_transfers or {}).get(s.id)
-        if transfer is None and (not s.aiProposable or s.controlType in ("keybind", "preset", "color")):
+        if transfer is None and s.id not in draft._explicit_keybinds and (
+            not s.aiProposable or s.controlType in ("keybind", "preset", "color")
+        ):
             filtered.append({**base, "settingId": s.id, "kind": "not_proposable",
                              "reason": f"{s.exactLabel} is a personal or hardware-specific setting; this request has no eligible reviewable value for it."})
             continue
@@ -301,6 +331,27 @@ def validate_draft(
             else:
                 kept.append(sentence)
         reply = " ".join(kept)
+        if player_events and _NO_HISTORY_CLAIM.search(reply):
+            notes.append("The reply denied access to change history that exists. Removed that sentence.")
+            reply = " ".join([p for p in re.split(r"(?<=[.!?])\s+", reply) if not _NO_HISTORY_CLAIM.search(p)]
+                             + ["Your recorded changes are listed in History, and I can restore a value from them."])
+        staged_ids = {r["settingId"] for r in recs}
+        sentences = re.split(r"(?<=[.!?])\s+", reply)
+        unbacked = [p for p in sentences if _INCLUDED_CLAIM.search(p) and (
+            {c.id for c in named_controls(store, game, p)} - staged_ids or (_KEYBIND_WORDS.search(p) and not any(
+                store.registry.setting(game, sid).controlType == "keybind" for sid in staged_ids
+                if store.registry.setting(game, sid) is not None))
+        )]
+        if unbacked:
+            # Every control a sentence says is staged or included must be in the validated draft.
+            notes.append("Removed a claim about a change that is not in the staged draft.")
+            reply = " ".join(p for p in sentences if p not in unbacked)
+        if draft.recommendations and not recs:
+            # Every proposed change was filtered, so a sentence saying something is staged would be false.
+            claims = [p for p in re.split(r"(?<=[.!?])\s+", reply) if _STAGING_CLAIM.search(p)]
+            if claims:
+                notes.append("The reply said changes were staged, but none passed validation.")
+                reply = " ".join(["No changes were staged.", *(p for p in re.split(r"(?<=[.!?])\s+", reply) if p not in claims)])
     if not reply:
         reply = "Here is what I found." if (recs or explanations or memory_actions) else "I could not produce a reliable answer for that."
 
@@ -332,6 +383,9 @@ def validate_draft(
     )
 
     return {
+        **({"exactTargets": draft._exact_targets} if draft._exact_targets else {}),
+        **({"explicitKeybinds": [r["settingId"] for r in recs if r["settingId"] in draft._explicit_keybinds]}
+           if draft._explicit_keybinds else {}),
         "intent": draft.intent,
         "reply": reply,
         "knownsAndUnknowns": _drop_numeric_claims(_clean(draft.knowns_and_unknowns, 450), notes, "the uncertainty note") or None,

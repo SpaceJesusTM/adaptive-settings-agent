@@ -14,6 +14,8 @@ SETTING_ALIASES: dict[str, dict[str, str]] = {
         "minimap orientation": "val.general.rotate",
         "minimap rotation": "val.general.rotate",
         "volume": "val.audio.overall_volume",
+        "crosshair color": "val.crosshair.primary_color",
+        "crosshair colour": "val.crosshair.primary_color",
     },
     "cs2": {
         "radar rotation": "cs2.game.radar_rotating",
@@ -23,6 +25,8 @@ SETTING_ALIASES: dict[str, dict[str, str]] = {
         "horizontal hud edge": "cs2.video.hud_edge_x",
         "vertical hud edge position": "cs2.video.hud_edge_y",
         "vertical hud edge": "cs2.video.hud_edge_y",
+        "crosshair color": "cs2.crosshair.xhair_color_hex",
+        "crosshair colour": "cs2.crosshair.xhair_color_hex",
     },
 }
 

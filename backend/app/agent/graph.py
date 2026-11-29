@@ -206,7 +206,8 @@ def build_turn_graph(
                     resolve_exact_actions(store, game, message, actions, extra_protected=protected)
                     if actions else AssistantDraft(intent="clarify", reply="Which in-game control and value should I use?")
                 )
-                if remaining_unresolved or unverified or parsed.missing_information or parsed.question:
+                # A model question only stands when some clause stayed unbound; otherwise it re-asks supplied facts.
+                if remaining_unresolved or unverified or (not actions and (parsed.missing_information or parsed.question)):
                     clarified.clarifying_question = (
                         parsed.question
                         or (f"Could you clarify: {'; '.join(remaining_unresolved)}?" if remaining_unresolved else None)
@@ -251,6 +252,11 @@ def build_turn_graph(
             objective = Objective("", [], None, False, False)
             if parsed is not None and clarified is None:
                 clarified = AssistantDraft(intent="clarify", reply="Which setting and exact value would you like to change?")
+            elif parsed is None and unresolved_clauses:
+                # Legacy composition still proposes values; validation binds them to the literal clauses or asks.
+                partial_exact = AssistantDraft(intent="clarify", reply="Which setting and exact value would you like to change?")
+                scope_plan = ScopePlan("focused", len(unresolved_clauses), True, False, False,
+                                       "Explicit catalogue operations that keep other settings unchanged.", [])
         conn = store.connect()
         try:
             audit = build_coverage_audit(

@@ -346,7 +346,7 @@ class ProposalService:
             items=filtered_items[:MAX_PROPOSAL_ITEMS],
             auto_staged=True,
             plan=plan,
-            grounded_transfer_ids=set((plan or {}).get("transfers", {})),
+            grounded_transfer_ids=set((plan or {}).get("transfers", {})) | set((plan or {}).get("explicitKeybinds", [])),
         )
         cnt = conn.execute(
             "SELECT COUNT(*) AS n FROM proposal_items WHERE proposal_id = ? AND status = 'pending'", (pid,)
