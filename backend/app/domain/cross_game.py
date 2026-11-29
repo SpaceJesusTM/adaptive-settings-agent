@@ -201,7 +201,9 @@ CROSS_GAME_MAPPINGS: list[dict[str, Any]] = [
             "val.controls.key_walk",
             "val.controls.key_crouch",
             "val.controls.key_use_object",
+            "val.controls.key_jump",
             "val.controls.key_ping",
+            "val.controls.key_reload",
             "val.controls.key_drop",
             "val.controls.key_inspect",
         ],
@@ -209,7 +211,9 @@ CROSS_GAME_MAPPINGS: list[dict[str, Any]] = [
             "cs2.kbmouse.key_walk",
             "cs2.kbmouse.key_duck",
             "cs2.kbmouse.key_use",
+            "cs2.kbmouse.key_jump",
             "cs2.kbmouse.key_player_ping",
+            "cs2.kbmouse.key_reload",
             "cs2.kbmouse.key_drop",
             "cs2.kbmouse.key_inspect",
         ],
@@ -222,7 +226,10 @@ CROSS_GAME_MAPPINGS: list[dict[str, Any]] = [
             "Also check Duck Mode / Walk Mode (Hold vs Toggle) in CS2 Keyboard & Mouse Settings if you rely on hold-to-walk "
             "precision, and rebind Player Ping intentionally if you are accustomed to Z in VALORANT (CS2 defaults MOUSE3)."
         ),
-        "safetyNote": "A grounded ping-key transfer can be staged for review. Check current bindings before applying.",
+        "safetyNote": (
+            "A key you rebound in the source game can be staged for review. Conflicts with existing bindings must be "
+            "resolved before applying, and keys you left at their defaults are never treated as a preference."
+        ),
         "proposable": False,
     },
     {
@@ -257,7 +264,10 @@ CROSS_GAME_MAPPINGS: list[dict[str, Any]] = [
             "Crosshair units, resolutions, and spread/recoil rendering differ between engines, so numerical length/thickness "
             "and share codes cannot be converted into a pixel-identical reticle."
         ),
-        "safetyNote": "Visual personal preferences — preview and tweak directly in each game's crosshair controls.",
+        "safetyNote": (
+            "A crosshair color you changed in the source game, when it is a color both games share, can be staged for review. "
+            "Style, length and thickness stay manual: preview them in each game's crosshair controls."
+        ),
         "proposable": False,
     },
     {
@@ -492,7 +502,8 @@ def compare_cross_game(
         "texture_quality": r"texture|graphics|video",
         "material_quality": r"material|shader|graphics|video",
         "texture_filtering": r"anisotropic|texture filtering|graphics|video",
-        "volume": r"volume|loudness",
+        "volume": r"volume|loudness|music",
+        "shadows": r"shadow",
         "radar": r"minimap|radar",
     }.items():
         if re.search(names, q):
@@ -715,6 +726,18 @@ def cross_game_evidence(store: Store, profile: ProfileService, conn: sqlite3.Con
     }
 
 
+# Only colors both games render identically by name are matched; pink, yellow-green and custom stay inspect-only.
+CROSSHAIR_COLORS = {"white": "#FFFFFF", "green": "#00FF00", "yellow": "#FFFF00", "cyan": "#00FFFF", "red": "#FF0000"}
+
+
+TRANSFER_ASSUMPTIONS = {
+    "sensitivity": "the same mouse DPI and default yaw in both games",
+    "key": "the same key is comfortable in the other game's layout",
+    "color": "the same named color stays easy to see on the other game's maps",
+    "volume": "equal slider percentages sound about equally loud",
+}
+
+
 @dataclass(frozen=True)
 class Transfer:
     topic: str
@@ -736,6 +759,20 @@ TRANSFERS = (
              kind="key"),
     Transfer("movement_and_use_keys", "val.controls.key_ping", "cs2.kbmouse.key_player_ping", "communication", 2.4,
              "key availability depends on the rest of your layout", kind="key"),
+    Transfer("movement_and_use_keys", "val.controls.key_crouch", "cs2.kbmouse.key_duck", "comfort", 2.5,
+             "CS2 Duck can be Hold or Toggle (Duck Mode), and the key may already be used by another CS2 control", kind="key"),
+    Transfer("movement_and_use_keys", "val.controls.key_jump", "cs2.kbmouse.key_jump", "comfort", 2.3,
+             "the key may already be used by another CS2 control", kind="key"),
+    Transfer("movement_and_use_keys", "val.controls.key_walk", "cs2.kbmouse.key_walk", "comfort", 2.3,
+             "CS2 Walk can be Hold or Toggle (Walk Mode), and the key may already be used by another CS2 control", kind="key"),
+    Transfer("movement_and_use_keys", "val.controls.key_use_object", "cs2.kbmouse.key_use", "comfort", 2.2,
+             "CS2 puts Inspect Weapon and the Buy Menu on nearby keys, so check for conflicts", kind="key"),
+    Transfer("movement_and_use_keys", "val.controls.key_reload", "cs2.kbmouse.key_reload", "comfort", 2.2,
+             "the key may already be used by another CS2 control", kind="key"),
+    Transfer("movement_and_use_keys", "val.controls.key_drop", "cs2.kbmouse.key_drop", "comfort", 2.0,
+             "the key may already be used by another CS2 control", kind="key"),
+    Transfer("movement_and_use_keys", "val.controls.key_inspect", "cs2.kbmouse.key_inspect", "comfort", 2.0,
+             "the key may already be used by another CS2 control", kind="key"),
     Transfer("frame_pacing_latency", "val.video.vsync", "cs2.video.vsync", "input_latency", 3.4,
              "disabling synchronization can reduce waiting but allow tearing",
              {"off": "0", "on": "1"}),
@@ -757,15 +794,25 @@ TRANSFERS = (
              "player contrast changes silhouette separation without copying outline colors"),
     Transfer("visual_clarity", "val.video.bloom", "cs2.video.boost_player_contrast", "visibility", 1.9,
              "bloom controls glow while player contrast changes silhouette separation"),
-    Transfer("crosshair_traits", "val.crosshair.primary_color", "cs2.crosshair.xhair_color_hex", "visibility", 2.3,
-             "color contrast varies by map and by game"),
-    Transfer("volume", "val.audio.overall_volume", "cs2.audio.master_volume", "comfort", 2.4,
-             "equal slider percentages can sound different"),
+    Transfer("crosshair_traits", "val.crosshair.primary_color", "cs2.crosshair.xhair_color_hex", "visibility", 2.5,
+             "color contrast varies by map and by game, and only the shared named colors are matched",
+             CROSSHAIR_COLORS, kind="color"),
+    Transfer("crosshair_traits", "val.crosshair.primary_center_dot", "cs2.crosshair.xhair_center_dot", "visibility", 2.2,
+             "a center dot is drawn differently in each game", {"off": "0", "on": "1"}),
+    Transfer("crosshair_traits", "val.crosshair.primary_outlines", "cs2.crosshair.xhair_outline", "visibility", 2.1,
+             "CS2 also offers a half outline, which is not copied", {"off": "0", "on": "1"}),
+    Transfer("volume", "val.audio.overall_volume", "cs2.audio.master_volume", "comfort", 2.6,
+             "loudness also depends on each game's mix and your system volume", kind="volume"),
+    Transfer("volume", "val.audio.music_overall_volume", "cs2.audio.master_music_volume", "focus", 2.3,
+             "CS2 also sets music per moment (menu, round start, round end), and this only matches the overall level",
+             kind="volume"),
+    Transfer("shadows", "val.video.cast_shadows", "cs2.video.global_shadow_quality", "performance", 2.2,
+             "the games expose shadows differently, so compare the quality tiers before changing anything"),
     Transfer("radar", "val.general.minimap_zoom", "cs2.game.radar_map_zoom", "visibility", 2.0,
              "the maps and zoom scales differ"),
 )
 
-PERSONAL_TRANSFER_IDS = {sid for r in TRANSFERS if r.kind in ("sensitivity", "key") for sid in (r.val, r.cs2)}
+PERSONAL_TRANSFER_IDS = {sid for r in TRANSFERS if r.kind != "inspect" for sid in (r.val, r.cs2)}
 KEY_ALIASES = {
     "Left Mouse Button": "MOUSE1", "Right Mouse Button": "MOUSE2", "Middle Mouse Button": "MOUSE3",
     "Thumb Mouse Button": "MOUSE4", "Thumb Mouse Button 2": "MOUSE5", "Mouse Wheel Up": "MWHEELUP",
@@ -866,6 +913,9 @@ def cross_game_opportunities(
         elif rule.kind == "key":
             aliases = KEY_ALIASES if source == "valorant" else {v: k for k, v in KEY_ALIASES.items()}
             value = aliases.get(original, original)
+        elif rule.kind == "volume":
+            number = coerce_number(original)
+            value = None if number is None else round(number / 100 if source == "valorant" else number * 100, 2)
         elif rule.val_to_cs2:
             mapping = rule.val_to_cs2 if source == "valorant" else {v: k for k, v in rule.val_to_cs2.items()}
             value = mapping.get(str(original))
@@ -910,7 +960,11 @@ def cross_game_opportunities(
         if rule.dimension in tentative:
             score += 0.15
         basis = "matches your saved setup fact" if fact else obs["sourceLabel"].lower()
-        based_on = f"{source_label} is {obs['display']} ({basis})."
+        if not fact and obs["sourceKind"] == "user_manual":
+            verb = "bound" if rule.kind == "key" else "set"
+            based_on = f"You {verb} {obs['label']} to {obs['display']} in {source_name}."
+        else:
+            based_on = f"{source_label} is {obs['display']} ({basis})."
         candidate = display_value(setting, value) if value is not None else None
         target_check = f"compare {target_label} ({tgt['display']})"
         caution = rule.caveat
@@ -927,6 +981,9 @@ def cross_game_opportunities(
         elif tgt_id in locks or tgt_id in protected:
             caution = "your protection keeps this setting in place"
         discover_why = f"{based_on[:-1]}, so {target_check} ({caution})."
+        assumption = TRANSFER_ASSUMPTIONS.get(rule.kind)
+        if assumption and not aligned:
+            discover_why += f" This assumes {assumption}."
         result.append({
             "topic": rule.topic, "settingId": tgt_id, "target": tgt,
             "source": {**obs, "confirmedFactId": fact["id"]} if fact else obs,
@@ -934,10 +991,39 @@ def cross_game_opportunities(
             "dimension": rule.dimension, "why": why, "basedOn": based_on,
             "discoverWhy": discover_why,
             "tradeoff": " ".join(caveats) or setting.riskOrTradeoffs,
-            "uncertainty": "Based on this setup choice. Review the suggested fit in your current game.",
+            "uncertainty": (f"Known: your {source_name} choice. Assumed: {assumption}. Review the fit in {target_name}."
+                            if assumption else "Based on this setup choice. Review the suggested fit in your current game."),
             "score": round(score, 3), "canStage": can_stage, "collisionReason": problem, "aligned": aligned,
         })
-    return sorted(result, key=lambda item: (-item["score"], item["settingId"]))
+    return _rank_with_diminishing_returns(store, target, result)
+
+
+FAMILY_REPEAT_PENALTY = 0.35
+
+
+def _rank_with_diminishing_returns(store: Store, game: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Order by score, discounting each further suggestion from an already-represented menu area.
+
+    A soft penalty rather than a quota: a clearly stronger graphics edit still outranks a weak personal control,
+    but several similar-strength edits no longer crowd every slot with one category.
+    """
+    def family(item: dict[str, Any]) -> str:
+        setting = store.require_setting(game, item["settingId"])
+        return "keybinds" if setting.controlType == "keybind" else setting.category
+
+    remaining = sorted(items, key=lambda item: (-item["score"], item["settingId"]))
+    ordered: list[dict[str, Any]] = []
+    taken: dict[str, int] = {}
+    while remaining:
+        best = max(remaining, key=lambda item: (
+            item["score"] - (0 if item["aligned"] else FAMILY_REPEAT_PENALTY * taken.get(family(item), 0)),
+            -remaining.index(item),
+        ))
+        remaining.remove(best)
+        ordered.append(best)
+        if not best["aligned"]:
+            taken[family(best)] = taken.get(family(best), 0) + 1
+    return ordered
 
 
 _GAME_TOKEN = r"(?:valorant|cs2|counter[ -]?strike(?:\s*2)?)"

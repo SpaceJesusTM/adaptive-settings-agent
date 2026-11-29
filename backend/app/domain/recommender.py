@@ -737,7 +737,8 @@ class RelevantNowService:
         cards = []
         seen = set()
         for item in cross_game_opportunities(self.store, self.profile, conn, evidence):
-            if item["settingId"] in seen:
+            # A target already holding the suggested value, by any route, is resolved rather than an opportunity.
+            if item["settingId"] in seen or item["aligned"]:
                 continue
             seen.add(item["settingId"])
             target = item["target"]
@@ -802,6 +803,9 @@ class RelevantNowService:
                 obs = observe_setting(self.store, conn, evidence["game"], evidence["settingId"])
                 if not obs or not values_equal(obs["value"], evidence["value"]) or obs["sourceKind"] != evidence["sourceKind"]:
                     return {**card, "state": "stale", "liveValue": cur, "liveDisplay": display_value(s, cur)}
+                if (card.get("targetDisplay") != "Inspect setting" and not values_equal(card["currentValue"], card["targetValue"])
+                        and values_equal(cur, card["targetValue"])):
+                    return {**card, "state": "applied", "liveValue": cur, "liveDisplay": display_value(s, cur)}
             if card.get("triggerGroup") == "followup":
                 rule_id = card.get("ruleId")
                 trig_batch_id = card.get("triggerBatchId")
