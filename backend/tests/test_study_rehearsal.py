@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -31,3 +32,31 @@ def test_scripted_rehearsal_cli_writes_valid_export_using_disposable_db(tmp_path
     assert all(row["matches"] for row in data["validation"]["reconstruction"].values())
     assert all(not tables["agent_runs"] for tables in data["attemptDatabases"].values())
     assert data["unavailableTasks"] == []
+
+
+def test_independent_verifier_joins_partial_applies_when_large_receipt_body_is_omitted():
+    proposals = runpy.run_path(str(ROOT / "scripts" / "verify_study_export.py"))["proposals"]
+    items = [
+        {"id": item, "proposal_id": "proposal", "setting_id": setting, "status": "applied",
+         "proposed_value_json": "1", "baseline_value_json": "0", "status_reason": None,
+         "edited_value_json": None, "why": None, "tradeoff": None, "based_on": None}
+        for item, setting in (("first", "setting-1"), ("second", "setting-2"))
+    ]
+    db = {
+        "proposals": [{"id": "proposal", "status": "applied", "source": "rules", "run_id": None,
+                       "applied_batch_id": "second-batch"}],
+        "proposal_items": items,
+        "change_batches": [{"id": f"{item}-batch", "proposal_id": "proposal"} for item in ("first", "second")],
+    }
+    changes = [
+        {"id": item["id"] + "-event", "batch_id": item["id"] + "-batch",
+         "setting_id": item["setting_id"], "new_value_json": "1"} for item in items
+    ]
+    audit = [
+        ({}, {"route": "/api/proposals/proposal/apply", "httpStatus": 200, "body": {"itemIds": [item["id"]]},
+              "response": {"omitted": "body_too_large"}, "changeBatchIds": [item["id"] + "-batch"]})
+        for item in items
+    ]
+
+    verified = proposals(db, changes, audit)
+    assert [item["appliedEventId"] for item in verified[0]["items"]] == ["first-event", "second-event"]

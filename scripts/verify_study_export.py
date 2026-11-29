@@ -178,6 +178,7 @@ def ai_timing(runs, events, start, end):
 
 def proposals(db, changes, api):
     by_batch_setting = {(e["batch_id"], e["setting_id"]): e for e in changes}
+    batch_proposals = {b["id"]: b["proposal_id"] for b in db["change_batches"]}
     edits = defaultdict(list)
     applies = {}
     for event, request in api:
@@ -186,8 +187,12 @@ def proposals(db, changes, api):
             edits[route[5]].append({"seq": event["seq"], "value": request["body"].get("value"),
                                     "httpStatus": request["httpStatus"]})
         if len(route) == 5 and route[2] == "proposals" and route[4] == "apply" and request["httpStatus"] == 200:
-            for item in request["body"].get("itemIds") or []:
-                applies[item] = request["response"].get("batchId")
+            candidates = [*request.get("changeBatchIds", []), request["response"].get("batchId")]
+            # The response body can be omitted for a large proposal. Batch links survive in the audit receipt.
+            batch = next((bid for bid in candidates if batch_proposals.get(bid) == route[3]), None)
+            if batch:
+                for item in request["body"].get("itemIds") or []:
+                    applies[item] = batch
     output = []
     for proposal in db["proposals"]:
         items = []
