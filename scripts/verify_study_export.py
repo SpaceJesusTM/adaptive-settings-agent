@@ -292,8 +292,10 @@ def verify(export, db_root, root):
     problems = []
     if export["protocol"] != protocol or export["manifest"]["rubricVersion"] != rubric["version"]:
         problems.append("Protocol definition or rubric version mismatch")
-    if study and export["events"] != study["study_events"]:
-        problems.append("Exported study event rows differ from study.db")
+    if study:
+        study_events = [event for event in study["study_events"] if event["study_id"] == study_id]
+        if export["events"] != study_events:
+            problems.append("Exported study event rows differ from study.db")
     free_export = export["freeWorkspaceDatabase"]
     free_db = database(directory / "study-free.db", free_export) if free_export is not None else {}
     problems.extend(f"Free Exploration DB and export differ in {table}"

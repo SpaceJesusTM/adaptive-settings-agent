@@ -60,3 +60,39 @@ def test_independent_verifier_joins_partial_applies_when_large_receipt_body_is_o
 
     verified = proposals(db, changes, audit)
     assert [item["appliedEventId"] for item in verified[0]["items"]] == ["first-event", "second-event"]
+
+
+def test_independent_verifier_scopes_registry_events_to_exported_study(tmp_path):
+    db_root = tmp_path / "shared"
+    exports = [tmp_path / f"{label}.json" for label in ("first", "second")]
+    env = {**os.environ, "OLLAMA_MODEL": "", "CSC2524_DB_PATH": str(db_root / "developer.db"),
+           "PYTHONUTF8": "1"}
+    for export in exports:
+        process = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "study_rehearsal.py"),
+             "--out", str(export), "--keep-db", str(db_root)],
+            cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        assert process.returncode == 0, process.stdout + process.stderr
+
+    for export in exports:
+        process = subprocess.run(
+            [sys.executable, str(ROOT / "scripts" / "verify_study_export.py"),
+             str(export), str(db_root), "--source", str(ROOT)],
+            cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+        )
+        assert process.returncode == 0, process.stdout + process.stderr
+        report = json.loads(process.stdout)
+        assert report["studyDbCompared"] is True
+        assert report["errors"] == []
+
+    incomplete = json.loads(exports[0].read_text(encoding="utf-8"))
+    incomplete["events"].pop(0)
+    exports[0].write_text(json.dumps(incomplete), encoding="utf-8")
+    process = subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "verify_study_export.py"),
+         str(exports[0]), str(db_root), "--source", str(ROOT)],
+        cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+    )
+    assert process.returncode == 1, process.stdout + process.stderr
+    assert "Exported study event rows differ from study.db" in json.loads(process.stdout)["errors"]
