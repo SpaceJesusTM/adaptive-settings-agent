@@ -483,7 +483,8 @@ _STATUS_FOLLOWUP = re.compile(
 )
 _REFERS_BACK = re.compile(
     r"\b(?:those|these|them|they|it|everything|the rest|all (?:four|three|two|\d+|of them)"
-    r"|the (?:four|three|two|\d+|changes|settings|items|ones)|my (?:changes|request))\b", re.I,
+    r"|the (?:four|three|two|\d+|(?:(?:requested|staged|proposed|previous) )?(?:changes|settings|items|ones))"
+    r"|my (?:changes|request))\b", re.I,
 )
 
 

@@ -15,6 +15,8 @@ VALORANT = {"val.general.rotate": "rotate", "val.video.network_rtt": "hide", "va
             "val.general.minimap_zoom": 0.9}
 FOLLOW_UPS = [
     "Which of those four are done now, and which are still left?",
+    "Which of the requested changes are done now?",
+    "Are the proposed settings applied?",
     "Are they all set now?",
     "What's still left to do from my request?",
 ]
