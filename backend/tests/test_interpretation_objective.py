@@ -121,3 +121,142 @@ def test_semantic_model_error_is_labelled(client, services, fake_model_holder, c
     result = _turn(client, "valorant", "Can you help me make my graphics look a little better?")
     assert result["provenance"]["route"] == "rules_fallback_after_model_error"
     assert result["provenance"]["modelCallCount"] == 1
+
+
+def test_temporary_memory_phrases_use_session_scope(client, services):
+    from app.agent.objective import explicit_memory_clauses, interpret_objective, objective_takes_precedence
+
+    set_condition(services, "adaptive", aiMode="fallback")
+    game = "cs2"
+
+    # Finding 1 reviewer input: "for this match" must save as session scope, not durable.
+    res = _turn(client, game, "Remember that I prioritize FPS for this match")
+    assert res["explicitMemoryActions"]
+    assert res["explicitMemoryActions"][0]["scope"] == "session"
+    conn = services.store.connect()
+    try:
+        prefs = services.profile.preferences(conn)
+        assert len(prefs) == 1
+        assert prefs[0]["dimension"] == "performance"
+        assert prefs[0]["scope"] == "session"
+    finally:
+        conn.close()
+
+    # Independent paraphrases: "for this game" and end-time phrase "until the end of tonight".
+    for phrase in (
+        "Remember that I prioritize visibility for this game",
+        "Remember that I prioritize input latency until the end of tonight",
+    ):
+        actions = explicit_memory_clauses(phrase, game)
+        assert actions and actions[0]["scope"] == "session", phrase
+        assert objective_takes_precedence(phrase), phrase
+        assert interpret_objective(phrase).explicit, phrase
+
+    # Durable phrasing still saves as durable.
+    durable = explicit_memory_clauses("Remember that I always prioritize visibility", game)
+    assert durable and durable[0]["scope"] == "durable"
+
+
+def test_semantic_merge_preserves_grounded_visibility_dimension(client, services, fake_model_holder, connected_ollama):
+    services.runner.settings = replace(services.runner.settings, agent_reasoning_mode="semantic")
+    set_condition(services, "adaptive", aiMode="local")
+    game = "cs2"
+    services.store.manual_change(game, [
+        Change("cs2.video.boost_player_contrast", "1"),
+        Change("cs2.video.dynamic_shadows", "1"),
+    ])
+
+    # Finding 5 reviewer input: model returns only performance, but user explicitly asked for visibility.
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "recommend", "objective_clause": 1, "request_clause": 1,
+        "dimensions": ["performance"], "scope": "graphics",
+    }])
+    res = _turn(client, game, "Improve frame pacing and visibility in the graphics settings")
+    proposed_ids = {r["settingId"] for r in res["recommendations"]}
+    assert "cs2.video.boost_player_contrast" not in proposed_ids
+    assert "cs2.video.dynamic_shadows" not in proposed_ids
+    assert "visibility" in res["goalDimensions"]
+    assert res["plan"]["objectiveStrength"] == "competitive"
+    if res.get("stagedProposalId"):
+        assert client.post(f"/api/proposals/{res['stagedProposalId']}/reject", json={}).status_code == 200
+
+    # Independent paraphrase: "see enemies" grounds visibility even if model omits it.
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "recommend", "objective_clause": 1, "request_clause": 1,
+        "dimensions": ["performance"], "scope": "graphics",
+    }])
+    res2 = _turn(client, game, "Optimize graphics for smoother FPS so I can see enemies clearly")
+    proposed_ids2 = {r["settingId"] for r in res2["recommendations"]}
+    assert "cs2.video.boost_player_contrast" not in proposed_ids2
+    assert "cs2.video.dynamic_shadows" not in proposed_ids2
+    assert "visibility" in res2["goalDimensions"]
+
+
+def test_extreme_fps_superlatives_stage_lowest_targets(client, services, fake_model_holder, connected_ollama):
+    services.runner.settings = replace(services.runner.settings, agent_reasoning_mode="semantic")
+    set_condition(services, "adaptive", aiMode="local")
+    game = "cs2"
+    services.store.manual_change(game, [Change("cs2.video.particle_detail", "3")])
+
+    # Finding 8 reviewer input: superlatives must ground max_fps even when model returns ordinary.
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "recommend", "objective_clause": 1, "request_clause": 2,
+        "dimensions": ["performance"], "strength": "ordinary", "scope": "graphics",
+    }])
+    res = _turn(client, game, "I want the fastest frame rate possible; configure graphics to get every last frame")
+    assert res["plan"]["objectiveStrength"] == "max_fps"
+    targets = {r["settingId"]: r["proposedValue"] for r in res["recommendations"]}
+    assert targets["cs2.video.particle_detail"] == "0"
+    if res.get("stagedProposalId"):
+        assert client.post(f"/api/proposals/{res['stagedProposalId']}/reject", json={}).status_code == 200
+
+    # Independent paraphrase: "maximum fps" + "as high as possible".
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "recommend", "objective_clause": 1, "request_clause": 1,
+        "dimensions": ["performance"], "strength": "ordinary", "scope": "graphics",
+    }])
+    res2 = _turn(client, game, "Configure graphics to push maximum FPS as high as possible")
+    assert res2["plan"]["objectiveStrength"] == "max_fps"
+    targets2 = {r["settingId"]: r["proposedValue"] for r in res2["recommendations"]}
+    assert targets2["cs2.video.particle_detail"] == "0"
+
+
+def test_preservation_lists_never_widen_graphics_scope(services):
+    from app.agent.objective import protected_setting_ids
+    from app.agent.scope import graphics_scope
+
+    store, profile = services.store, services.profile
+    game = "cs2"
+
+    # Finding 9 reviewer input: preservation list must not widen domain to "all" or propose Game -> Show FPS.
+    msg = "Optimize graphics for frame pacing without changing audio and HUD"
+    assert graphics_scope(msg)
+    draft, scope, _ = fallback_turn(store, profile, game, msg, {})
+    assert scope.setting_domain == "graphics"
+    assert draft.recommendations
+    assert all(store.registry.setting(game, r.setting_id).tabId == "video" for r in draft.recommendations)
+    assert all(not r.setting_id.startswith("cs2.game.") for r in draft.recommendations)
+
+    # Independent paraphrase: preservation list with controls, radar, and audio keeps graphics domain.
+    msg2 = "Improve rendering frame pacing without touching controls, radar, and audio"
+    assert graphics_scope(msg2)
+    draft2, scope2, _ = fallback_turn(store, profile, game, msg2, {})
+    assert scope2.setting_domain == "graphics"
+    assert all(store.registry.setting(game, r.setting_id).tabId == "video" for r in draft2.recommendations)
+
+    # Real B2 study instruction suffix: keeps Video-only scope and protects all named categories.
+    b2_msg = (
+        "Imagine you are playing competitively and want the highest practical frame rate and responsive gameplay "
+        "while keeping enemies clearly visible. Configure the graphics and frame-pacing settings accordingly, "
+        "but keep your personal controls, crosshair, audio settings, resolution and aspect ratio unchanged."
+    )
+    assert graphics_scope(b2_msg)
+    draft_b2, scope_b2, _ = fallback_turn(store, profile, game, b2_msg, {})
+    assert scope_b2.setting_domain == "graphics"
+    assert scope_b2.objective_strength == "competitive"
+    assert draft_b2.recommendations
+    assert all(store.registry.setting(game, r.setting_id).tabId == "video" for r in draft_b2.recommendations)
+    prot = protected_setting_ids(store, game, b2_msg)
+    assert {"cs2.video.resolution", "cs2.video.aspect_ratio", "cs2.audio.master_volume", "cs2.kbmouse.mouse_sensitivity"} <= prot
+    assert any(sid.startswith("cs2.crosshair.") for sid in prot)
+    assert any(store.registry.setting(game, sid).controlType == "keybind" for sid in prot)

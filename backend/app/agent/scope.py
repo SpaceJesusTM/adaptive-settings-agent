@@ -27,10 +27,25 @@ _GRAPHICS_SCOPE_RE = re.compile(
 _OTHER_SCOPE_RE = re.compile(
     r"\b(?:also|include|and)\s+(?:the\s+)?(?:radar|minimap|hud|audio|controls|keybinds|voice chat)\b", re.I,
 )
+_PRESERVE_SPAN_RE = re.compile(
+    r"\b(?:keep|leave|preserve)\s+(?:(?!\b(?:keep|leave|preserve)\b)[^.!?;]){1,180}?"
+    r"\s+(?:unchanged|as (?:it|they) (?:is|are)|exactly as (?:it|they) (?:is|are)|the same|alone)\b"
+    r"|\b(?:(?:don['’]t|do not|never)\s+(?:change|touch|adjust|modify)|"
+    r"without\s+(?:changing|touching|adjusting|modifying))\s+[^.!?;]{1,155}?"
+    r"(?=(?:,?\s+(?:and\s+)?(?:(?:just|only|please|also)\s+)?(?:set|change|adjust|switch|put|display|enable|disable|turn|"
+    r"restore|revert|reset|optimi[sz]e|configure|improve|boost|reduce|fix|make|help|recommend|suggest|"
+    r"explain|tell me|remember|but|then|keep|leave|preserve|tune)\b)|[.!?;]|$)",
+    re.I,
+)
+
+
+def positive_request_text(text: str) -> str:
+    return _PRESERVE_SPAN_RE.sub(" ", text or "")
 
 
 def graphics_scope(text: str) -> bool:
-    return bool(_GRAPHICS_SCOPE_RE.search(text) and not _OTHER_SCOPE_RE.search(text) and not _FULL_SETUP_RE.search(text))
+    positive = positive_request_text(text)
+    return bool(_GRAPHICS_SCOPE_RE.search(positive) and not _OTHER_SCOPE_RE.search(positive) and not _FULL_SETUP_RE.search(positive))
 
 
 def scope_allows_setting(scope: ScopePlan, setting) -> bool:

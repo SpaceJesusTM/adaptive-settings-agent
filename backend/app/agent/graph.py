@@ -45,7 +45,9 @@ from .prompts import (
 from .schemas import AssistantDraft, BatchDraft, DraftRecommendation
 from .scope import ScopePlan
 from .objective import Objective, objective_takes_precedence, prepare_objective, quoted_as_example
-from .decisions import apply_interpretation, interpret, model_exact_actions, numbered_clauses, select_candidates
+from .decisions import (
+    apply_interpretation, ground_draft_recommendations, interpret, model_exact_actions, numbered_clauses, select_candidates,
+)
 from .tools import MAX_TOOL_RESULT_CHARS, ToolContext, langchain_tools, options_text, run_tool, search_settings
 from .telemetry import TurnTelemetry
 from .validate import needs_repair, validate_draft
@@ -95,6 +97,8 @@ class TurnState(TypedDict, total=False):
     needs_plan: bool
     started_mono: float
     partial_exact: AssistantDraft | None
+    direct_actions: list[Any]
+    unresolved_clauses: list[str]
 
 
 def _to_lc(messages: list[tuple[str, str]]) -> list[BaseMessage]:
@@ -195,13 +199,20 @@ def build_turn_graph(
                 store, game, message, objective, scope_plan, protected, parsed, clauses,
             )
             if parsed.action == "exact" or direct_actions:
-                actions, unverified = model_exact_actions(store, game, message, parsed, clauses, candidate_ids, candidates_for)
+                actions, unverified, remaining_unresolved = model_exact_actions(
+                    store, game, message, parsed, clauses, candidate_ids, candidates_for,
+                )
                 clarified = (
                     resolve_exact_actions(store, game, message, actions, extra_protected=protected)
                     if actions else AssistantDraft(intent="clarify", reply="Which in-game control and value should I use?")
                 )
-                if unverified or parsed.missing_information or parsed.question:
-                    clarified.clarifying_question = parsed.question or "Could you confirm the remaining setting names and target values?"
+                if remaining_unresolved or unverified or parsed.missing_information or parsed.question:
+                    clarified.clarifying_question = (
+                        parsed.question
+                        or (f"Could you clarify: {'; '.join(remaining_unresolved)}?" if remaining_unresolved else None)
+                        or clarified.clarifying_question
+                        or "Could you confirm the remaining setting names and target values?"
+                    )
                 if not actions and not clarified.clarifying_question:
                     clarified.clarifying_question = "Which value would you like for each setting?"
                 count = len(clarified.recommendations)
@@ -212,8 +223,11 @@ def build_turn_graph(
                 conn = store.connect()
                 try:
                     weights = profile.dimension_weights(conn, game, include_objective=False)
-                    profile.prioritize_objective(weights, scope_plan.inferred_dimensions, objective.text,
-                                                 takes_precedence=objective_takes_precedence(objective.text))
+                    profile.prioritize_objective(
+                        weights, scope_plan.inferred_dimensions, objective.text,
+                        takes_precedence=objective.strength in ("max_fps", "max_fidelity")
+                        or objective_takes_precedence(objective.text),
+                    )
                 finally:
                     conn.close()
             if scope_plan.setting_domain == "graphics" and scope_plan.inferred_dimensions:
@@ -225,9 +239,9 @@ def build_turn_graph(
                 "objectiveGrounded": parsed.objective_clause in clauses, "requestGrounded": parsed.request_clause in clauses,
             }
         elif direct_actions and unresolved_clauses:
-            partial_exact = resolve_exact_actions(store, game, message, direct_actions)
-            count = len(partial_exact.recommendations)
-            scope_plan = ScopePlan("focused" if count else "explain_only", count, bool(count), False, False,
+            partial_exact = resolve_exact_actions(store, game, message, direct_actions, extra_protected=protected)
+            count = max(1, len(partial_exact.recommendations) + len(unresolved_clauses))
+            scope_plan = ScopePlan("focused", count, True, False, False,
                                    "Explicit catalogue operations within a mixed request.", [])
             objective = Objective("", [], None, False, False)
         if not direct_actions and preserves_other_settings(message) and not (
@@ -309,12 +323,17 @@ def build_turn_graph(
             })
 
         audit_ids = [c["settingId"] for c in audit["candidates"][: max(1, scope_plan.max_recs)]]
+        unresolved_ids = (
+            [hit["id"] for u in unresolved_clauses[:6] for hit in search_settings(ctx, u, limit=3)["results"]]
+            if partial_exact is not None
+            else []
+        )
         if scope_plan.scope == "explain_only":
             candidates = [h["id"] for h in searched][:6]
         elif scope_plan.single_setting_hint and searched:
             candidates = list(dict.fromkeys([h["id"] for h in searched[:3]] + audit_ids[:1]))
         else:
-            candidates = list(dict.fromkeys(audit_ids + [h["id"] for h in searched]))[: max(10, scope_plan.max_recs + 4)]
+            candidates = list(dict.fromkeys(audit_ids + unresolved_ids + [h["id"] for h in searched]))[: max(10, scope_plan.max_recs + 4)]
 
         needs_plan = False
         if max_tool_rounds > 0 and clarified is None:
@@ -357,6 +376,8 @@ def build_turn_graph(
             "protected": protected,
             "clarified": clarified,
             "partial_exact": partial_exact,
+            "direct_actions": direct_actions,
+            "unresolved_clauses": unresolved_clauses,
             "weights": weights,
             "audit": audit,
             "context": context,
@@ -580,13 +601,41 @@ def build_turn_graph(
         started = time.perf_counter()
         progress("Checking suggestions against the catalogue, locks and allowed values")
         draft = state.get("draft")
-        if draft is not None and (exact := state.get("partial_exact")) is not None:
-            question = draft.clarifying_question or (draft.reply if draft.intent == "clarify" else None)
-            draft = exact.model_copy(update={
-                "clarifying_question": question or "Could you clarify the remaining part of the request?",
-                "explanations": [*exact.explanations, *draft.explanations],
-            })
         scope_plan: ScopePlan = state["scope_plan"]
+        if draft is not None and (exact := state.get("partial_exact")) is not None:
+            direct_actions = state.get("direct_actions") or []
+            unresolved_clauses = state.get("unresolved_clauses") or []
+            grounded, covered = ground_draft_recommendations(
+                store, state["game"], unresolved_clauses, draft.recommendations,
+                {a.setting_id for a in direct_actions},
+            )
+            merged_draft = (
+                resolve_exact_actions(
+                    store, state["game"], state["message"], [*direct_actions, *grounded],
+                    extra_protected=state.get("protected"),
+                )
+                if grounded else exact
+            )
+            remaining = [u for u in unresolved_clauses if u not in covered]
+            existing_exp_ids = {e.setting_id for e in merged_draft.explanations}
+            extra_explanations = [e for e in draft.explanations if e.setting_id not in existing_exp_ids]
+            if remaining:
+                question = (
+                    draft.clarifying_question
+                    or (draft.reply if draft.intent == "clarify" else None)
+                    or f"Could you clarify: {'; '.join(remaining)}?"
+                )
+            else:
+                question = merged_draft.clarifying_question or draft.clarifying_question
+            draft = merged_draft.model_copy(update={
+                "clarifying_question": question,
+                "explanations": [*merged_draft.explanations, *extra_explanations],
+            })
+            count = len(draft.recommendations)
+            scope_plan = ScopePlan(
+                "focused" if count else "explain_only", count, bool(count), False, False,
+                "Explicit catalogue operations within a mixed request.", [],
+            )
         audit = state["audit"]
         validated = (
             validate_draft(
@@ -605,7 +654,7 @@ def build_turn_graph(
             else None
         )
         feedback = needs_repair(draft, validated, state["message"], scope_plan=scope_plan, audit=audit)
-        if state.get("clarified") is not None:
+        if state.get("clarified") is not None or (state.get("partial_exact") is not None and validated is not None):
             feedback = None
         if validated is not None:
             partial = bool(state.get("batch_partial", False))

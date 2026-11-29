@@ -6,11 +6,30 @@ from dataclasses import dataclass, replace
 
 from ..catalog.schema import GoalHint, Setting
 from .scope import ObjectiveStrength, graphics_scope
-from .intent import detect_dimensions, detect_explicit_memory, is_goal_statement, is_speculative
+from .intent import detect_dimensions, detect_explicit_memory, is_goal_statement, is_speculative, is_temporary_scope
+
+SETTING_ALIASES: dict[str, dict[str, str]] = {
+    "valorant": {
+        "minimap": "val.general.rotate",
+        "minimap orientation": "val.general.rotate",
+        "minimap rotation": "val.general.rotate",
+        "volume": "val.audio.overall_volume",
+    },
+    "cs2": {
+        "radar rotation": "cs2.game.radar_rotating",
+        "rotating radar": "cs2.game.radar_rotating",
+        "volume": "cs2.audio.master_volume",
+        "horizontal hud edge position": "cs2.video.hud_edge_x",
+        "horizontal hud edge": "cs2.video.hud_edge_x",
+        "vertical hud edge position": "cs2.video.hud_edge_y",
+        "vertical hud edge": "cs2.video.hud_edge_y",
+    },
+}
 
 _SPLIT = re.compile(
     r"[.!?;]+(?:\s+|$)|,?\s+\b(?:but|also|and)\s+(?="
-    r"(?:tonight|today|for now|for this session|i still (?:need|want)|explain|tell me|remember|keep\b|leave\b|don['’]t\b|do not\b))",
+    r"(?:tonight|today|for now|for this (?:session|match|game)|i still (?:need|want)|explain|tell me|remember|keep\b|leave\b|don['’]t\b|do not\b))"
+    r"|(?:\s*,\s*|\s+)(?=without\s+(?:changing|touching|adjusting|modifying)\b)",
     re.I,
 )
 _ACCEPTED_COST = re.compile(
@@ -18,13 +37,12 @@ _ACCEPTED_COST = re.compile(
     r"(?:give up|sacrifice|trade|lose|accept)\s+[^.!?;]{1,90}?\s+(?:if|for|to)\s+",
     re.I,
 )
-_CURRENT = re.compile(r"\b(?:today|tonight|for now|this session|right now)\b", re.I)
 _DURABLE_OR_PREFERENCE = re.compile(
     r"^\s*(?:also\s+)?(?:remember|from now on|don't forget|keep in mind|"
     r"i\s+(?:normally|usually|always|prefer|value|would rather|care more|don['’]t (?:really )?care|do not (?:really )?care))\b",
     re.I,
 )
-_NOT_OBJECTIVE = re.compile(r"^\s*(?:also\s+)?(?:keep|leave|don['’]t|do not|avoid|everything except|"
+_NOT_OBJECTIVE = re.compile(r"^\s*(?:also\s+)?(?:keep|leave|don['’]t|do not|avoid|without\s+(?:changing|touching|adjusting|modifying)|everything except|"
     r"i (?:want|need) to keep|that recommendation was wrong)\b", re.I)
 _TEMPORARY_END = re.compile(
     r"^\s*(?:(?:actually|okay|ok|now)[, ]+)?(?:"
@@ -33,28 +51,44 @@ _TEMPORARY_END = re.compile(
     r")\s*[.!?]*$", re.I,
 )
 _PROTECT = re.compile(
-    r"\b(?:keep|leave|preserve)\s+(?P<keep>[^.!?;]{1,155}?)\s+"
+    r"\b(?:keep|leave|preserve)\s+(?P<keep>(?:(?!\b(?:keep|leave|preserve)\b)[^.!?;]){1,180}?)\s+"
     r"(?:unchanged|as (?:it|they) (?:is|are)|exactly as (?:it|they) (?:is|are)|the same|alone)\b"
     r"|\b(?:i (?:want|need) to keep|keep) (?P<shadows>(?:my |the )?(?:global |dynamic )?shadows)\s+because\b"
     r"|\b(?:(?:don['’]t|do not|never)\s+(?:change|touch|adjust|modify)|"
-    r"without\s+(?:changing|touching|adjusting|modifying))\s+(?P<avoid>[^.!?;]{1,110})",
+    r"without\s+(?:changing|touching|adjusting|modifying))\s+(?P<avoid>[^.!?;]{1,155})",
     re.I,
 )
-_END_PROTECTION = re.compile(r",?\s+(?:and |also )?(?:explain|tell me|remember|but|then)\b", re.I)
+_END_PROTECTION = re.compile(
+    r",?\s+(?:and |also )?(?:explain|tell me|remember|but|then)\b"
+    r"|,?\s+(?:and\s+)?(?:(?:just|only|please|also)\s+)?(?:set|change|adjust|switch|put|display|enable|disable|turn|"
+    r"restore|revert|reset|optimi[sz]e|configure|improve|boost|reduce|fix|make|help|recommend|suggest|keep|leave|preserve|tune)\b"
+    r"|,\s+(?:i\s+(?:want|need|would\s+like|['’]d\s+like)|show\s+\S+\s+(?:as|to|at))\b",
+    re.I,
+)
+_CATCHALL_PROTECT = re.compile(
+    r"^(?:anything else|everything else|the rest|any other settings|all other settings|the other (?:edits?|changes?))\b",
+    re.I,
+)
 
 
-_INTENSIFIER = r"(?:max(?:imum)?|highest|most|best possible|as (?:high|much|many) as (?:possible|i can))"
+_INTENSIFIER = (
+    r"(?:(?:absolute\s+)?(?:max(?:imum)?|highest|fastest|most|top|peak|ultimate|best)(?:\s+possible)?"
+    r"|as (?:high|fast|much|many) as (?:possible|i can))"
+)
 _FRAME_RATE = r"(?:fps|frame[ -]?rates?|frames(?: per second)?)"
 _FIDELITY = r"(?:visual (?:quality|fidelity)|graphics(?: quality)?|image quality|rendering quality|fidelity)"
 _MAX_FPS = re.compile(
-    rf"\b{_INTENSIFIER}\s+{_FRAME_RATE}\b|\bmaximi[sz]e\s+(?:the\s+)?{_FRAME_RATE}\b"
-    rf"|\b{_FRAME_RATE}\b[^.!?;]{{0,36}}\b(?:at all costs|above all else|as (?:high|much) as possible)\b"
-    rf"|\bas many\s+{_FRAME_RATE}\b[^.!?;]{{0,25}}\bas possible\b", re.I,
+    rf"\b{_INTENSIFIER}\s+{_FRAME_RATE}\b|\b(?:maximi[sz]e|max\s+out)\s+(?:the\s+|my\s+)?{_FRAME_RATE}\b"
+    rf"|\b{_FRAME_RATE}\b[^.!?;]{{0,45}}\b(?:at all costs|above all else|as (?:high|fast|much) as (?:possible|i can))\b"
+    rf"|\bas (?:many|high)\s+{_FRAME_RATE}\b[^.!?;]{{0,25}}\bas (?:possible|i can)\b"
+    rf"|\bevery\s+(?:last|single)\s+(?:frame|fps)\b"
+    rf"|\ball\s+(?:the\s+)?(?:frames|fps)\s+(?:i can|possible)\b",
+    re.I,
 )
 _MAX_FIDELITY = re.compile(
-    rf"\b{_INTENSIFIER}\s+{_FIDELITY}\b|\bmaximi[sz]e\s+(?:the\s+)?{_FIDELITY}\b"
+    rf"\b{_INTENSIFIER}\s+{_FIDELITY}\b|\b(?:maximi[sz]e|max\s+out)\s+(?:the\s+|my\s+)?{_FIDELITY}\b"
     rf"|\b(?:highest|ultra) settings\b[^.!?;]{{0,30}}(?:quality|fidelity|graphics)"
-    rf"|\b{_FIDELITY}\b[^.!?;]{{0,40}}\b(?:at all costs|as high as possible)\b", re.I,
+    rf"|\b{_FIDELITY}\b[^.!?;]{{0,40}}\b(?:at all costs|as high as (?:possible|i can))\b", re.I,
 )
 _BALANCE = re.compile(r"\b(?:balanc(?:e|ed|ing)|middle ground|compromise)\b", re.I)
 
@@ -146,7 +180,7 @@ def interpret_objective(message: str) -> Objective:
         p for p in clauses
         if not _NOT_OBJECTIVE.search(p)
         and not re.match(r"^(?:also\s+)?(?:and\s+)?(?:explain|tell me what|where|why|what does|what are the downsides)\b", p, re.I)
-        and (not _DURABLE_OR_PREFERENCE.search(p) or _CURRENT.search(p))
+        and (not _DURABLE_OR_PREFERENCE.search(p) or is_temporary_scope(p))
     ]
     text = ". ".join(current)
     positive = []
@@ -172,39 +206,87 @@ def interpret_objective(message: str) -> Objective:
 
 
 def objective_takes_precedence(text: str) -> bool:
-    return bool(_CURRENT.search(text) or re.search(r"\b(configure|optimi[sz]e|make|set me up|instead)\b", text, re.I))
+    return bool(is_temporary_scope(text) or re.search(r"\b(configure|optimi[sz]e|make|set me up|instead)\b", text, re.I))
+
+
+def _matched_protected_ids(settings: list[Setting], game: str, raw_terms: str) -> set[str]:
+    terms = raw_terms.lower().strip()
+    if not terms or _CATCHALL_PROTECT.match(terms):
+        return set()
+    protected: set[str] = set()
+    aliases = SETTING_ALIASES.get(game, {})
+    for item in re.split(r"\s*,\s*|\s+(?:and|or)\s+", terms):
+        cleaned = re.sub(r"^(?:the|my|your|personal)\s+|\s+settings?$", "", item.strip())
+        if cleaned in aliases:
+            protected.add(aliases[cleaned])
+    for s in settings:
+        label = s.exactLabel.lower()
+        if (
+            (len(label) >= 4 and re.search(rf"(?<!\w){re.escape(label)}(?!\w)", terms))
+            or ("resolution" in terms and "resolution" in label)
+            or ("aspect ratio" in terms and "aspect ratio" in label)
+            or (re.search(r"anti[ -]?aliasing|\bmsaa\b", terms)
+                and ("anti-aliasing" in label or s.key == "msaa"))
+            or (re.search(r"\b(?:graphics|video) settings\b", terms) and s.tabId == "video")
+            or (("aim feel" in terms or "feel of aiming" in terms or "aiming feels" in terms)
+                and ("sensitivity" in label or s.controlType == "keybind" or ".crosshair." in s.id))
+            or ("sensitivity" in terms and "sensitivity" in label)
+            or (re.fullmatch(r"(?:my |the )?(?:global |dynamic )?shadows", terms)
+                and "shadow" in label and ("global" not in terms or "global" in label)
+                and ("dynamic" not in terms or "dynamic" in label))
+            or ("crosshair" in terms and (s.tabId == "crosshair" or ".crosshair." in s.id))
+            or (re.search(r"\baudio\b|\bsound settings\b", terms) and s.tabId == "audio")
+            or (re.search(r"\bhud\b", terms) and (s.subtabId in {"hud", "hud_edge"} or "hud" in label))
+            or (re.search(r"\b(?:controls|keybinds|key bindings)\b", terms)
+                and (s.controlType == "keybind" or s.tabId in {"controls", "kbmouse"}
+                     or "sensitivity" in label))
+        ):
+            protected.add(s.id)
+    return protected
+
+
+def protected_setting_spans(store, game: str, message: str) -> list[tuple[int, int, set[str]]]:
+    settings = store.registry.settings(game)
+    if quoted_as_example(message):
+        return []
+    spans: list[tuple[int, int, set[str]]] = []
+    for match in _PROTECT.finditer(message):
+        if match["keep"] is not None:
+            ids = _matched_protected_ids(settings, game, match["keep"])
+            if ids:
+                spans.append((match.start(), match.end(), ids))
+            continue
+        if match["shadows"] is not None:
+            ids = _matched_protected_ids(settings, game, match["shadows"])
+            if ids:
+                spans.append((match.start(), match.end(), ids))
+            continue
+        avoid = match["avoid"]
+        avoid_start = match.start("avoid")
+        if _CATCHALL_PROTECT.match(avoid.strip()):
+            continue
+        bounded = _END_PROTECTION.split(avoid, maxsplit=1)[0]
+        # Only consume trailing list segments in an open-ended "don't change ..." phrase if they match settings.
+        parts = list(re.finditer(r"[^,]+?(?=\s*,\s*|\s+(?:and|or)\s+|$)", bounded, re.I))
+        ids: set[str] = set()
+        consumed_end = avoid_start
+        for part in parts:
+            seg = part.group(0).strip()
+            seg_ids = _matched_protected_ids(settings, game, seg)
+            if seg_ids:
+                ids.update(seg_ids)
+                consumed_end = avoid_start + part.end()
+            elif ids:
+                break
+        if ids:
+            spans.append((match.start(), consumed_end, ids))
+    return spans
 
 
 def protected_setting_ids(store, game: str, message: str) -> set[str]:
-    settings = store.registry.settings(game)
-    matches = list(_PROTECT.finditer(message))
     protected: set[str] = set()
-    if quoted_as_example(message):
-        return protected
-    for match in matches:
-        terms = _END_PROTECTION.split(match["keep"] or match["avoid"] or match["shadows"], maxsplit=1)[0].lower()
-        for s in settings:
-            label = s.exactLabel.lower()
-            if (
-                (len(label) >= 4 and re.search(rf"(?<!\w){re.escape(label)}(?!\w)", terms))
-                or ("resolution" in terms and "resolution" in label)
-                or ("aspect ratio" in terms and "aspect ratio" in label)
-                or (re.search(r"anti[ -]?aliasing|\bmsaa\b", terms)
-                    and ("anti-aliasing" in label or s.key == "msaa"))
-                or (re.search(r"\b(?:graphics|video) settings\b", terms) and s.tabId == "video")
-                or (("aim feel" in terms or "feel of aiming" in terms or "aiming feels" in terms)
-                    and ("sensitivity" in label or s.controlType == "keybind" or ".crosshair." in s.id))
-                or ("sensitivity" in terms and "sensitivity" in label)
-                or (re.fullmatch(r"(?:my |the )?(?:global |dynamic )?shadows", terms.strip())
-                    and "shadow" in label and ("global" not in terms or "global" in label)
-                    and ("dynamic" not in terms or "dynamic" in label))
-                or ("crosshair" in terms and (s.tabId == "crosshair" or ".crosshair." in s.id))
-                or (re.search(r"\baudio\b|\bsound settings\b", terms) and s.tabId == "audio")
-                or (re.search(r"\b(?:controls|keybinds|key bindings)\b", terms)
-                    and (s.controlType == "keybind" or s.tabId in {"controls", "kbmouse"}
-                         or "sensitivity" in label))
-            ):
-                protected.add(s.id)
+    for _, _, ids in protected_setting_spans(store, game, message):
+        protected.update(ids)
     return protected
 
 
@@ -291,7 +373,7 @@ def explicit_memory_clauses(message: str, game: str) -> list[dict]:
             r"(push[ -]to[ -]talk|push[ -]to[ -]use mic|voice activation|open mic(?:rophone)?|automatic voice)"
             r"(?:\s+(?:in|for)\s+(valorant|cs2))?", statement, re.I,
         )
-        if voice and not _CURRENT.search(clause):
+        if voice and not is_temporary_scope(clause):
             named_game = voice[2].lower() if voice[2] else game
             mode = "Push To Talk" if voice[1].lower().startswith("push") else (
                 "Automatic" if named_game == "valorant" else "Open Microphone"
@@ -299,7 +381,7 @@ def explicit_memory_clauses(message: str, game: str) -> list[dict]:
             extracted = [{"kind": "fact", "factKey": "voice_activation", "valueText": mode,
                           "scope": "durable", "game": named_game, "quote": clause[:180]}]
         for action in extracted:
-            if action["kind"] == "fact" and _CURRENT.search(clause):
+            if action["kind"] == "fact" and is_temporary_scope(clause):
                 continue
             if action["kind"] == "preference":
                 action["appliesToGame"] = named_scope[0].lower() if named_scope else None

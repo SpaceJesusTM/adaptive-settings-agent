@@ -125,3 +125,238 @@ def test_unknown_clause_reaches_model_or_labelled_fallback(client, services, fak
     assert result["provenance"]["source"] == "fallback"
     assert "could not interpret" in result["reply"]
     assert [r["settingId"] for r in result["recommendations"]] == ["cs2.audio.master_volume"]
+
+
+def test_semantic_numeric_quote_binds_unit_and_sign(client, services, fake_model_holder, connected_ollama):
+    from dataclasses import replace
+
+    services.runner.settings = replace(services.runner.settings, agent_reasoning_mode="semantic")
+    set_condition(services, "adaptive", aiMode="local")
+    game = "cs2"
+
+    # Finding 2 reviewer input: value_quote="1" against "1%" must never stage 100% (1.0).
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "exact", "objective_clause": 0, "request_clause": 1,
+        "actions": [{
+            "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+            "setting_quote": "Master Volume", "value_quote": "1",
+        }],
+    }])
+    rejected = _turn(client, game, "I need Master Volume at 1%")
+    assert rejected["recommendations"] == []
+    assert rejected["intent"] == "clarify"
+
+    # Independent paraphrase: sign or written percent unit must also stay bound.
+    for msg in ("I need Master Volume at 1 percent", "I need Master Volume at -1%"):
+        fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+            "action": "exact", "objective_clause": 0, "request_clause": 1,
+            "actions": [{
+                "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+                "setting_quote": "Master Volume", "value_quote": "1",
+            }],
+        }])
+        res = _turn(client, game, msg)
+        assert res["recommendations"] == []
+
+    # Valid normalized quote matching 1% (0.01) still stages 0.01.
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "exact", "objective_clause": 0, "request_clause": 1,
+        "actions": [{
+            "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+            "setting_quote": "Master Volume", "value_quote": "0.01",
+        }],
+    }])
+    valid = _turn(client, game, "I need Master Volume at 1%")
+    assert [(r["settingId"], r["proposedValue"]) for r in valid["recommendations"]] == [("cs2.audio.master_volume", 0.01)]
+
+
+def test_semantic_rejects_negated_and_contrasted_values(client, services, fake_model_holder, connected_ollama):
+    from dataclasses import replace
+
+    services.runner.settings = replace(services.runner.settings, agent_reasoning_mode="semantic")
+    set_condition(services, "adaptive", aiMode="local")
+    game = "cs2"
+
+    # Finding 3 reviewer input 1: negated value must produce no proposal.
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "exact", "objective_clause": 0, "request_clause": 1,
+        "actions": [{
+            "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+            "setting_quote": "Master Volume", "value_quote": "20%",
+        }],
+    }])
+    neg = _turn(client, game, "I don't want Master Volume at 20%")
+    assert neg["recommendations"] == []
+    assert not neg.get("stagedProposalId")
+
+    # Finding 3 reviewer input 2: contrasted value ("rather than 20%") must never stage 20%.
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "exact", "objective_clause": 0, "request_clause": 1,
+        "actions": [{
+            "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+            "setting_quote": "Master Volume", "value_quote": "20%",
+        }],
+    }])
+    contrasted_bad = _turn(client, game, "I would like Master Volume at 40% rather than 20%")
+    assert contrasted_bad["recommendations"] == []
+    assert contrasted_bad["intent"] == "clarify" or contrasted_bad.get("clarifyingQuestion")
+
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "exact", "objective_clause": 0, "request_clause": 1,
+        "actions": [{
+            "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+            "setting_quote": "Master Volume", "value_quote": "40%",
+        }],
+    }])
+    contrasted_ok = _turn(client, game, "I would like Master Volume at 40% rather than 20%")
+    assert [(r["settingId"], r["proposedValue"]) for r in contrasted_ok["recommendations"]] == [("cs2.audio.master_volume", 0.4)]
+    assert client.post(f"/api/proposals/{contrasted_ok['stagedProposalId']}/reject", json={}).status_code == 200
+
+    # Independent paraphrases: "should not be" and "instead of".
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "exact", "objective_clause": 0, "request_clause": 1,
+        "actions": [{
+            "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+            "setting_quote": "Master Volume", "value_quote": "25%",
+        }],
+    }])
+    paraphrase_neg = _turn(client, game, "Master Volume should not be 25%")
+    assert paraphrase_neg["recommendations"] == []
+
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "exact", "objective_clause": 0, "request_clause": 1,
+        "actions": [{
+            "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+            "setting_quote": "Master Volume", "value_quote": "25%",
+        }],
+    }])
+    paraphrase_contrast = _turn(client, game, "I need Master Volume at 55% instead of 25%")
+    assert paraphrase_contrast["recommendations"] == []
+
+
+def test_clause_bounded_exclusions_aliases_and_direct_conflict(client, services):
+    set_condition(services, "adaptive", aiMode="fallback")
+
+    # Finding 4 reviewer input 1: leading catch-all must not block mentioned setting.
+    res1 = _turn(client, "cs2", "Without changing anything else, set Master Volume to 38%")
+    assert [(r["settingId"], r["proposedValue"]) for r in res1["recommendations"]] == [("cs2.audio.master_volume", 0.38)]
+    assert client.post(f"/api/proposals/{res1['stagedProposalId']}/reject", json={}).status_code == 200
+
+    # Finding 4 reviewer input 2: alias exclusion conflicting with command must clarify, not stage.
+    res2 = _turn(client, "cs2", "Set Master Volume to 40%; keep volume unchanged")
+    assert res2["recommendations"] == []
+    assert res2["intent"] == "clarify"
+    assert res2.get("clarifyingQuestion")
+
+    # Independent paraphrases: leading "Don't touch the rest" and VALORANT alias conflict.
+    res3 = _turn(client, "cs2", "Don't touch the rest, set Master Volume to 44%")
+    assert [(r["settingId"], r["proposedValue"]) for r in res3["recommendations"]] == [("cs2.audio.master_volume", 0.44)]
+
+    res4 = _turn(client, "valorant", "Switch minimap orientation to Fixed; leave minimap unchanged")
+    assert res4["recommendations"] == []
+    assert res4["intent"] == "clarify"
+    assert res4.get("clarifyingQuestion")
+
+
+def test_partial_preservation_span_hands_off_unrecognized_text(client, services, fake_model_holder, connected_ollama):
+    set_condition(services, "adaptive", aiMode="local")
+    game = "cs2"
+
+    # Finding 6 reviewer input: must not take rules fast path; must hand off leftover "configure Wizard Mode".
+    msg = "Set Master Volume to 36%; keep Show ping unchanged and configure Wizard Mode"
+    assert exact_draft(services.store, game, msg) is None
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "intent": "clarify", "reply": "I couldn't find Wizard Mode.", "clarifying_question": "Which setting do you mean by Wizard Mode?",
+    }])
+    res = _turn(client, game, msg)
+    assert res["provenance"]["source"] == "ai"
+    assert res["provenance"]["modelCallCount"] >= 1
+    assert [(r["settingId"], r["proposedValue"]) for r in res["recommendations"]] == [("cs2.audio.master_volume", 0.36)]
+    assert "Wizard Mode" in (res.get("clarifyingQuestion") or "")
+    assert client.post(f"/api/proposals/{res['stagedProposalId']}/reject", json={}).status_code == 200
+
+    # Independent paraphrase: "don't touch Show ping and tune Turbo Boost".
+    msg2 = "Set Master Volume to 37%; don't touch Show ping and tune Turbo Boost"
+    assert exact_draft(services.store, game, msg2) is None
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "intent": "clarify", "reply": "Which setting is Turbo Boost?",
+    }])
+    res2 = _turn(client, game, msg2)
+    assert res2["provenance"]["modelCallCount"] >= 1
+    assert [(r["settingId"], r["proposedValue"]) for r in res2["recommendations"]] == [("cs2.audio.master_volume", 0.37)]
+    assert res2.get("clarifyingQuestion")
+
+
+def test_mixed_exact_tracks_unresolved_clauses_in_semantic_and_legacy_modes(
+    client, services, fake_model_holder, connected_ollama
+):
+    from dataclasses import replace
+
+    set_condition(services, "adaptive", aiMode="local")
+    game = "cs2"
+
+    # Finding 7 semantic mode reviewer input: model omits Wizard Mode -> still clarify!
+    services.runner.settings = replace(services.runner.settings, agent_reasoning_mode="semantic")
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "exact", "objective_clause": 0, "request_clause": 1,
+        "actions": [{
+            "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+            "setting_quote": "Master Volume", "value_quote": "34%",
+        }],
+    }])
+    sem1 = _turn(client, game, "Set Master Volume to 34%; set Wizard Mode to Blue")
+    assert [(r["settingId"], r["proposedValue"]) for r in sem1["recommendations"]] == [("cs2.audio.master_volume", 0.34)]
+    assert sem1.get("clarifyingQuestion")
+    assert client.post(f"/api/proposals/{sem1['stagedProposalId']}/reject", json={}).status_code == 200
+
+    # Independent semantic paraphrase: model omits Mystery Toggle -> clarify.
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "action": "exact", "objective_clause": 0, "request_clause": 1,
+        "actions": [{
+            "control_id": "cs2.audio.master_volume", "clause": 1, "operation": "set",
+            "setting_quote": "Master Volume", "value_quote": "35%",
+        }],
+    }])
+    sem2 = _turn(client, game, "Set Master Volume to 35%; switch Mystery Toggle to On")
+    assert [(r["settingId"], r["proposedValue"]) for r in sem2["recommendations"]] == [("cs2.audio.master_volume", 0.35)]
+    assert sem2.get("clarifyingQuestion")
+    assert client.post(f"/api/proposals/{sem2['stagedProposalId']}/reject", json={}).status_code == 200
+
+    # Finding 7 legacy mode reviewer input: model returns grounded Show ping -> Always; both must be staged.
+    services.runner.settings = replace(services.runner.settings, agent_reasoning_mode="legacy")
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "intent": "recommend",
+        "reply": "Prepared Show ping on Always.",
+        "recommendations": [{
+            "setting_id": "cs2.game.telemetry_ping",
+            "proposed_value": "Always",
+            "why_for_goal": "Requested by the player.",
+            "confidence": "high",
+        }],
+    }])
+    leg1 = _turn(client, game, "Set Master Volume to 33%; I'd like Show ping on Always")
+    assert {r["settingId"]: r["proposedValue"] for r in leg1["recommendations"]} == {
+        "cs2.audio.master_volume": 0.33,
+        "cs2.game.telemetry_ping": "2",
+    }
+    assert not leg1.get("clarifyingQuestion")
+    assert client.post(f"/api/proposals/{leg1['stagedProposalId']}/reject", json={}).status_code == 200
+
+    # Independent legacy paraphrase: grounded ping merged while unresolved Wizard Mode still clarified.
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[{
+        "intent": "recommend",
+        "reply": "Prepared Show ping on Always.",
+        "recommendations": [{
+            "setting_id": "cs2.game.telemetry_ping",
+            "proposed_value": "2",
+            "why_for_goal": "Requested by the player.",
+            "confidence": "high",
+        }],
+    }])
+    leg2 = _turn(client, game, "Set Master Volume to 31%; I want Show ping as Always; configure Wizard Mode")
+    assert {r["settingId"]: r["proposedValue"] for r in leg2["recommendations"]} == {
+        "cs2.audio.master_volume": 0.31,
+        "cs2.game.telemetry_ping": "2",
+    }
+    assert leg2.get("clarifyingQuestion")
+    assert "Wizard Mode" in leg2["clarifyingQuestion"]

@@ -14,7 +14,7 @@ from .exact import (
     ExactAction, equivalent_value_quote, exact_actions, exact_alias_ids, exact_setting, preservation_clause,
 )
 from .explain import explanation_target, named_controls
-from .objective import Objective, objective_strength, protected_setting_ids
+from .objective import Objective, interpret_objective, objective_strength, protected_setting_ids
 from .schemas import AssistantDraft, DimensionLit, DraftRecommendation
 from .scope import ObjectiveStrength, ScopePlan, graphics_scope
 
@@ -33,8 +33,19 @@ _EXACT_REQUEST = re.compile(
 )
 _INFORMATIONAL = re.compile(r"^\s*(?:how|why|what|where|is|are|was|did|tell me)\b", re.I)
 _NEGATIVE_ACTION = re.compile(
-    r"\b(?:do not|don['’]t|never|without)\s+(?:set|put|change|switch|adjust|display|restore|revert)\b", re.I,
+    r"\b(?:(?:do not|don['’]t|doesn['’]t|did not|didn['’]t|never|without|would not|wouldn['’]t|cannot|can['’]t|won['’]t)\s+"
+    r"(?:set|put|change|switch|adjust|display|restore|revert|want|like|need|make|show|use|have|keep|leave)"
+    r"|(?:should|must|need)\s+not\s+(?:be|read|have|use)"
+    r"|(?:shouldn['’]t|mustn['’]t)\s+(?:be|read|have|use)"
+    r"|(?:want|like|need)\s+[^.!?;,]{0,40}?\bnot\s+(?:to\s+be|at|to|as|on)\b"
+    r"|rather\s+not\b)",
+    re.I,
 )
+_CONTRAST_SPLIT = re.compile(
+    r"(?:,\s*|\s+)(?:rather than|instead of|as opposed to|not(?:\s+(?:at|to|as|on))?)\b",
+    re.I,
+)
+_NUMERIC_QUOTE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:%|percent))?$", re.I)
 
 
 class SettingAction(BaseModel):
@@ -109,16 +120,45 @@ def evidence_span(message: str, quote: str, *, minimum: int = 5) -> str:
     phrase = quote.strip()
     if len(phrase) < minimum:
         return ""
-    pattern = rf"(?<![\w.]){re.escape(phrase)}(?!\w|\.\d)"
+    if _NUMERIC_QUOTE.fullmatch(phrase):
+        suffix = r"(?!\w|\.\d)" if re.search(r"(?:%|percent)$", phrase, re.I) else r"(?!\w|\.\d|\s*(?:%|percent\b))"
+        pattern = rf"(?<![\w.+-]){re.escape(phrase)}{suffix}"
+    else:
+        pattern = rf"(?<![\w.]){re.escape(phrase)}(?!\w|\.\d)"
     match = re.search(pattern, message, re.I)
     return match[0] if match else ""
 
 
+def _affirmative_clause(clause: str) -> str:
+    text = clause.strip()
+    if (
+        not text
+        or _INFORMATIONAL.search(text)
+        or _NEGATIVE_ACTION.search(text)
+        or re.match(r"^\s*(?:not|never|rather than|instead of|don['’]t|do not|avoid|without)\b", text, re.I)
+    ):
+        return ""
+    return _CONTRAST_SPLIT.split(text, maxsplit=1)[0].strip()
+
+
+def _clause_covers(unresolved: str, clause: str, store, game: str, control_id: str, setting_quote: str) -> bool:
+    u_norm = unresolved.lower().strip(" .!?;,")
+    c_norm = clause.lower().strip(" .!?;,")
+    if not u_norm or (u_norm not in c_norm and c_norm not in u_norm):
+        return False
+    if setting_quote and evidence_span(unresolved, setting_quote, minimum=3):
+        return True
+    if control_id in exact_alias_ids(game, unresolved):
+        return True
+    return any(s.id == control_id for s in named_controls(store, game, unresolved))
+
+
 def model_exact_actions(store, game, message, parsed, clauses, control_ids, candidates_for):
     """Bind each suggested operation to the current turn and a retrieved catalogue control."""
-    rules_actions, _ = exact_actions(store, game, message)
+    rules_actions, unresolved_clauses = exact_actions(store, game, message)
     actions = list(rules_actions)
     unknown = []
+    covered_clauses: set[str] = set()
     for action in parsed.actions[:24]:
         setting = store.registry.setting(game, action.control_id)
         if action.control_id not in control_ids or setting is None:
@@ -127,30 +167,32 @@ def model_exact_actions(store, game, message, parsed, clauses, control_ids, cand
         indexed = clauses.get(action.clause, "")
         matches = []
         for clause in dict.fromkeys((indexed, *clauses.values())):
-            setting_quote = evidence_span(clause, action.setting_quote, minimum=3)
+            aff = _affirmative_clause(clause)
+            if not aff:
+                continue
+            setting_quote = evidence_span(aff, action.setting_quote, minimum=3)
             raw = action.value_quote.strip().rstrip(".!?")
-            value = evidence_span(clause, raw, minimum=1)
+            value = evidence_span(aff, raw, minimum=1)
             if not value and action.operation == "set":
-                value = equivalent_value_quote(setting, clause, raw)
-            if not setting_quote and exact_alias_ids(game, clause) == {setting.id}:
+                value = equivalent_value_quote(setting, aff, raw)
+            if not setting_quote and exact_alias_ids(game, aff) == {setting.id}:
                 if exact_setting(store, game, action.setting_quote) == setting:
                     setting_quote = action.setting_quote
             if setting_quote and (value or action.operation == "restore"):
-                matches.append((clause, setting_quote, value))
+                matches.append((clause, aff, setting_quote, value))
         if not matches:
             unknown.append(action.setting_quote)
             continue
-        clause, setting_quote, value = matches[0]
+        clause, aff, setting_quote, value = matches[0]
         resolved = exact_setting(store, game, setting_quote)
         named = {s.id for s in named_controls(store, game, setting_quote)}
         candidates = {resolved.id} if resolved else named or candidates_for(setting_quote)
-        if (len(candidates) != 1 or action.control_id not in candidates
-                or not _EXACT_REQUEST.search(clause) or _INFORMATIONAL.search(clause) or _NEGATIVE_ACTION.search(clause)):
+        if len(candidates) != 1 or action.control_id not in candidates or not _EXACT_REQUEST.search(aff):
             unknown.append(setting_quote)
             continue
         if action.operation == "restore" and not (
-            re.search(r"\b(?:restore|revert|return|back)\b", clause, re.I)
-            and re.search(r"\b(?:previous|before|earlier)\b", clause, re.I)
+            re.search(r"\b(?:restore|revert|return|back)\b", aff, re.I)
+            and re.search(r"\b(?:previous|before|earlier)\b", aff, re.I)
         ):
             unknown.append(setting_quote)
             continue
@@ -160,7 +202,49 @@ def model_exact_actions(store, game, message, parsed, clauses, control_ids, cand
             direct_for_clause, _ = exact_actions(store, game, clause)
             if not any(d.setting_id == action.control_id for d in direct_for_clause):
                 actions.append(candidate)
-    return actions, unknown
+        for unresolved in unresolved_clauses:
+            if _clause_covers(unresolved, clause, store, game, action.control_id, setting_quote):
+                covered_clauses.add(unresolved)
+    remaining_unresolved = [u for u in unresolved_clauses if u not in covered_clauses]
+    return actions, unknown, remaining_unresolved
+
+
+def ground_draft_recommendations(
+    store, game: str, unresolved_clauses: list[str], recommendations: list[DraftRecommendation], existing_ids: set[str],
+) -> tuple[list[ExactAction], set[str]]:
+    """Independently ground model draft recommendations against unresolved exact clauses."""
+    grounded: list[ExactAction] = []
+    covered: set[str] = set()
+    seen = set(existing_ids)
+    for rec in recommendations:
+        setting = store.registry.setting(game, rec.setting_id) or exact_setting(store, game, rec.setting_id)
+        if setting is None or setting.id in seen:
+            continue
+        raw = str(rec.proposed_value).strip().rstrip(".!?")
+        if not raw:
+            continue
+        for clause in unresolved_clauses:
+            aff = _affirmative_clause(clause)
+            if not aff or not _EXACT_REQUEST.search(aff):
+                continue
+            named_settings = named_controls(store, game, aff)
+            named = {s.id for s in named_settings} | exact_alias_ids(game, aff)
+            if (
+                re.search(r"(?<!\w)volume(?!\w)", aff, re.I)
+                and not any("volume" in s.exactLabel.lower() for s in named_settings)
+                and (vol := exact_setting(store, game, "volume")) is not None
+            ):
+                named.add(vol.id)
+            if setting.id not in named:
+                continue
+            value = evidence_span(aff, raw, minimum=1) or equivalent_value_quote(setting, aff, raw)
+            if not value:
+                continue
+            grounded.append(ExactAction(setting.id, value, "set"))
+            seen.add(setting.id)
+            covered.add(clause)
+            break
+    return grounded, covered
 
 
 def apply_interpretation(store, game, message, objective, scope, protected, parsed, clauses):
@@ -172,7 +256,8 @@ def apply_interpretation(store, game, message, objective, scope, protected, pars
     if parsed.action == "clarify" and parsed.question and not objective.explicit:
         return objective, scope, protected, AssistantDraft(intent="clarify", reply=parsed.question)
     clause = clauses.get(parsed.objective_clause, "")
-    dims = list(dict.fromkeys(parsed.dimensions))[:5]
+    grounded_dims = list(objective.dimensions) if objective.explicit else (interpret_objective(clause).dimensions if clause else [])
+    dims = list(dict.fromkeys([*grounded_dims, *parsed.dimensions]))[:5]
     explanation = evidence_span(message, parsed.explanation_quote) or objective.explanation
     objective = replace(objective, explanation=explanation)
     grounded_protections = set()
@@ -191,15 +276,19 @@ def apply_interpretation(store, game, message, objective, scope, protected, pars
             intent="clarify", reply="Which setting or settings should stay unchanged?",
         )
     if parsed.action == "recommend" and clause and dims:
-        # Direct detection wins when the current turn makes a literal trade-off explicit.
-        strength = objective.strength if objective.strength != "ordinary" else objective_strength(clause, dims)
+        # Direct detection wins when the current turn makes a literal trade-off or extreme intensity explicit.
+        strength_text = objective.text if objective.explicit else clause
+        strength = objective.strength if objective.strength != "ordinary" else objective_strength(strength_text, dims)
+        if strength == "ordinary":
+            strength = objective_strength(clause, dims)
         if strength == "ordinary" and parsed.strength in {"competitive", "balanced"}:
             strength = parsed.strength
         if strength == "max_fps":
             dims = ["performance", *(d for d in dims if d not in {"performance", "visual_quality"})]
         elif strength == "max_fidelity":
             dims = ["visual_quality", *(d for d in dims if d not in {"performance", "visual_quality"})]
-        objective = replace(objective, text=clause, dimensions=dims, explicit=True, strength=strength)
+        obj_text = objective.text if (objective.explicit and len(objective.text) > len(clause)) else clause
+        objective = replace(objective, text=obj_text, dimensions=dims, explicit=True, strength=strength)
         if scope.scope == "explain_only":
             request = clauses.get(parsed.request_clause, "")
             requested_options = request and (
@@ -210,9 +299,10 @@ def apply_interpretation(store, game, message, objective, scope, protected, pars
                             auto_stage=bool(requested_options),
                             reason="Objective inferred from the current request.")
         domain = scope.setting_domain
-        if graphics_scope(clause) or parsed.scope == "graphics":
+        if graphics_scope(obj_text) or parsed.scope == "graphics" or strength in {"max_fps", "max_fidelity"}:
             domain = "graphics"
-        scope = replace(scope, inferred_dimensions=dims, objective_strength=strength, setting_domain=domain)
+        max_recs = max(scope.max_recs, 20) if strength in {"max_fps", "max_fidelity"} and scope.scope == "category_optimization" else scope.max_recs
+        scope = replace(scope, inferred_dimensions=dims, objective_strength=strength, setting_domain=domain, max_recs=max_recs)
     return objective, scope, protected, None
 
 

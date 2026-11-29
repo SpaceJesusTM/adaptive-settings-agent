@@ -28,7 +28,7 @@ EXPLAIN_PATTERNS = [r"\bwhat (does|do|is|are)\b", r"\bexplain\b", r"\bwhat's\b",
 NAVIGATE_PATTERNS = [r"\bwhere (is|are|can i find|do i find)\b", r"\bfind (the )?setting\b", r"\bshow me (where|the)\b",
                      r"\btake me to\b"]
 PREFERENCE_PATTERNS = [r"\bi (prefer|care more about|care about|value|would rather|'d rather|don't care about|do not care about)\b",
-                       r"\bmore than\b", r"\bover max", r"\bjust for (today|now|this session)\b", r"\bthis session\b",
+                       r"\bmore than\b", r"\bover max", r"\bjust for (today|now|this session|this match|this game)\b", r"\bthis session\b",
                        r"\bfrom now on\b", r"\balways\b.*\bprefer\b"]
 RECOMMEND_PATTERNS = [
     r"\bshould i (turn|set|enable|disable|use|keep|change|lower|raise)\b",
@@ -63,7 +63,20 @@ _KEY_BIND_RE = re.compile(
     r"\b(?:use|prefer|bound to|bind|is|=)\s+([A-Z0-9][A-Z0-9_]{0,8})\b|\b(MOUSE[1-5]|CAPS\s*LOCK|CAPSLOCK|LSHIFT|SHIFT|LCTRL|CTRL|ALT|SPACE|TAB)\b",
     re.I,
 )
-SESSION_HINTS = [r"\btoday\b", r"\bthis session\b", r"\bfor now\b", r"\bjust this\b", r"\btonight\b", r"\bonly for (?:today|now)\b"]
+TEMPORARY_SCOPE_RE = re.compile(
+    r"\b(?:"
+    r"today|tonight|this evening|for now|right now|just this|temporar(?:y|ily)"
+    r"|(?:for\s+)?this\s+(?:session|match|round)"
+    r"|for\s+this\s+game"
+    r"|only\s+for\s+(?:today|now|tonight|this\s+(?:session|match|game|round))"
+    r"|for\s+the\s+(?:rest\s+of\b|next\s+(?:\d+|few|couple(?:\s+of)?)\s+(?:minutes?|hours?|games?|matches?|rounds?))"
+    r"|(?:until|'?til|through)\s+(?:tomorrow|tonight|today|later|midnight|noon|next\b|\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?\b"
+    r"|(?:the\s+)?(?:end|rest|finish|match|game|session|round|tournament|stream)\b|after\b"
+    r"|this\s+(?:match|game|session|round|evening|tournament)\b|i\s+(?:finish|stop|quit|log\s*off|switch|upgrade|get)\b)"
+    r")\b",
+    re.I,
+)
+SESSION_HINTS = [TEMPORARY_SCOPE_RE.pattern]
 DEPRIORITIZE_HINTS = [r"\bdon't care about\b", r"\bdo not care about\b", r"\bless important\b", r"\bnot bothered about\b"]
 
 
@@ -87,6 +100,10 @@ def _any(patterns: list[str], text: str) -> bool:
     return any(re.search(p, text) for p in patterns)
 
 
+def is_temporary_scope(text: str) -> bool:
+    return bool(TEMPORARY_SCOPE_RE.search(text or ""))
+
+
 def classify(text: str) -> str:
     t = (text or "").lower()
     if _any(NAVIGATE_PATTERNS, t):
@@ -103,7 +120,7 @@ def classify(text: str) -> str:
 
 
 def preference_scope(text: str) -> str:
-    return "session" if _any(SESSION_HINTS, (text or "").lower()) else "durable"
+    return "session" if is_temporary_scope(text) else "durable"
 
 
 def preference_direction_for(text: str, dimension: str) -> str:

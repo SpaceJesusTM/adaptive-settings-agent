@@ -9,26 +9,10 @@ from ..catalog.schema import Setting
 from ..domain.db import loads
 from ..domain.profile import ProfileService
 from ..domain.values import ValueError_, availability_problem, display_value, normalize_value, values_equal
-from .objective import protected_setting_ids
+from .objective import SETTING_ALIASES, protected_setting_ids, protected_setting_spans
 from .schemas import AssistantDraft, DraftExplanation, DraftRecommendation
 
-_ALIASES = {
-    "valorant": {
-        "minimap": "val.general.rotate",
-        "minimap orientation": "val.general.rotate",
-        "minimap rotation": "val.general.rotate",
-        "volume": "val.audio.overall_volume",
-    },
-    "cs2": {
-        "radar rotation": "cs2.game.radar_rotating",
-        "rotating radar": "cs2.game.radar_rotating",
-        "volume": "cs2.audio.master_volume",
-        "horizontal hud edge position": "cs2.video.hud_edge_x",
-        "horizontal hud edge": "cs2.video.hud_edge_x",
-        "vertical hud edge position": "cs2.video.hud_edge_y",
-        "vertical hud edge": "cs2.video.hud_edge_y",
-    },
-}
+_ALIASES = SETTING_ALIASES
 _COMMAND = re.compile(r"^(?:set|change|adjust|switch|put|display|show)\s+(.+?)\s+(?:to|at|as)\s+(.+)$", re.I)
 _TOGGLE = re.compile(r"^(enable|disable|turn on|turn off)\s+(.+)$", re.I)
 _TOGGLE_TRAILING = re.compile(r"^(?:turn|switch) (.+?) (on|off)$", re.I)
@@ -40,14 +24,15 @@ _RESTORE_INFORMAL = re.compile(
     r"^put\s+(.+?)\s+back\s+(?:to its previous value|where it was before(?: i touched it| those (?:edits|changes))?)$",
     re.I,
 )
-_TEMPORAL = r"(?:tonight|today|this (?:session|evening|match)|now|right now)"
+_TEMPORAL = r"(?:tonight|today|this (?:session|evening|match|game)|now|right now)"
 _TEMPORAL_PREFIX = re.compile(rf"^(?:just\s+)?(?:for\s+)?{_TEMPORAL}(?:\s+only)?$", re.I)
 _TEMPORAL_SUFFIX = re.compile(rf"\s+(?:just\s+)?(?:for\s+)?{_TEMPORAL}(?:\s+only)?$", re.I)
 _PREFIX = re.compile(r"^(?:(?:and|but|then|also|please)\s+|(?:could|can|would) you\s+)+", re.I)
 _PRESERVE_REST = re.compile(
-    r"(?:keep|leave|preserve) (?:everything else|the rest|all other settings|the other (?:edit|change))"
-    r"(?: (?:unchanged|alone|as (?:it is|they are)|the same))?"
-    r"|(?:don['’]t|do not) (?:touch|change|adjust|modify) (?:anything else|the rest|any other settings)",
+    r"(?:keep|leave|preserve)\s+(?:everything else|anything else|the rest|all other settings|any other settings|the other (?:edits?|changes?))"
+    r"(?:\s+(?:unchanged|alone|as (?:it is|they are)|exactly as (?:it is|they are)|the same))?"
+    r"|(?:(?:don['’]t|do not|never)\s+(?:touch|change|adjust|modify)|without\s+(?:changing|touching|adjusting|modifying))\s+"
+    r"(?:anything else|everything else|the rest|any other settings|all other settings)",
     re.I,
 )
 _CLAUSE_START = (
@@ -124,10 +109,19 @@ def exact_actions(store, game: str, message: str) -> tuple[list[ExactAction], li
         term = restore[1] if restore else command[1] if command else toggle[2] if toggle else trailing[1] if trailing else ""
         setting = exact_setting(store, game, term) if term else None
         if setting is None:
-            # Named exclusions are independently verified by the same validator as broader turns.
-            if not protected_setting_ids(store, game, clause) or not re.match(
-                r"^(?:keep|leave|preserve|don['’]t|do not)\b", clause, re.I
-            ):
+            # Consume only recognized named-exclusion spans; any leftover text forces interpretation.
+            spans = protected_setting_spans(store, game, clause)
+            if spans:
+                chunks = []
+                pos = 0
+                for start, end, _ in spans:
+                    chunks.append(clause[pos:start])
+                    pos = end
+                chunks.append(clause[pos:])
+                remainder = _PREFIX.sub("", " ".join(chunks).strip(" ,;.")).strip()
+                if remainder and remainder.lower() not in {"and", "then", "but", "also", "please"}:
+                    unresolved.append(remainder)
+            else:
                 unresolved.append(clause)
             continue
         raw = command[2] if command else toggle[1].lower() if toggle else f"turn {trailing[2].lower()}" if trailing else ""
@@ -176,7 +170,8 @@ def equivalent_value_quote(setting: Setting, clause: str, raw: str) -> str:
     """Allow model-normalized values only when a unique literal in the clause has that value."""
     if setting.controlType == "slider":
         options = re.findall(
-            r"(?<![\w.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:%|percent\b))?(?!\w|\.\d)", clause, re.I,
+            r"(?<![\w.+-])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:%|percent\b))?(?!\w|\.\d|\s*(?:%|percent\b))",
+            clause, re.I,
         )
     else:
         options = [
@@ -208,8 +203,8 @@ def resolve_exact_actions(
         values = store.flat_values(conn, game)
         hardware = store.hardware(conn)
         locked = set(store.locks(conn, game))
-        protected = protected_setting_ids(store, game, message) | ProfileService(store).objective_protections(conn, game)
-        protected.update(extra_protected or ())
+        turn_protected = protected_setting_ids(store, game, message) | (extra_protected or set())
+        saved_protected = ProfileService(store).objective_protections(conn, game)
         questions = []
         for setting_id, commands in requested.items():
             setting = store.require_setting(game, setting_id)
@@ -238,7 +233,10 @@ def resolve_exact_actions(
             problem = availability_problem(store.registry, setting, {**values, setting.id: value}, hardware)
             if values_equal(current, value):
                 guidance = f"{setting.exactLabel} is already {shown}."
-            elif setting.id in protected:
+            elif setting.id in turn_protected:
+                guidance = f"Should I change {setting.exactLabel} or keep it unchanged? Your request both changes it and asks to keep it protected."
+                questions.append(guidance)
+            elif setting.id in saved_protected:
                 guidance = f"{setting.exactLabel} is protected by your instructions to keep it unchanged."
             elif setting.id in locked:
                 guidance = f"{setting.exactLabel} is locked for assistant changes."
@@ -269,5 +267,6 @@ def resolve_exact_actions(
         reply=" ".join(manual_steps),
         recommendations=recs,
         explanations=explanations,
+        clarifying_question=" ".join(questions) if questions else None,
         navigate_to=explanations[0].setting_id if explanations else next(iter(requested)),
     )
