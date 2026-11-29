@@ -11,6 +11,43 @@ from .conftest import FakeChatModel, set_condition, value_of
 from .test_interpretation_exact import _turn
 
 
+@pytest.mark.parametrize("mode", ["legacy", "semantic", "fallback"])
+@pytest.mark.parametrize(
+    ("game", "prefix", "sync_on", "sync_off", "reflex_boost"),
+    [("cs2", "cs2", "1", "0", "2"), ("valorant", "val", "on", "off", "on_boost")],
+)
+def test_maximum_fps_removes_vsync_cap_without_adding_reflex(
+    client, services, fake_model_holder, connected_ollama, mode, game, prefix, sync_on, sync_off, reflex_boost,
+):
+    services.runner.settings = replace(
+        services.runner.settings, agent_reasoning_mode="legacy" if mode == "fallback" else mode,
+    )
+    set_condition(services, "adaptive", aiMode="fallback" if mode == "fallback" else "local")
+    sync, reflex = f"{prefix}.video.vsync", f"{prefix}.video.nvidia_reflex"
+    services.store.manual_change(game, [Change(sync, sync_on)])
+    if mode == "semantic":
+        output = {"action": "recommend", "objective_clause": 1, "request_clause": 1,
+                  "dimensions": ["performance"], "strength": "max_fps", "scope": "graphics"}
+    else:
+        output = {"intent": "recommend", "reply": "I recommend enabling NVIDIA Reflex for higher FPS.",
+                  "recommendations": [{"setting_id": reflex, "proposed_value": reflex_boost,
+                                       "why_for_goal": "Reduce input latency.", "confidence": "medium"}]}
+    fake_model_holder["model"] = FakeChatModel(compose_payloads=[output])
+    before = value_of(services, game, sync)
+    result = _turn(client, game, "I only care about the maximum possible FPS, visuals don't matter.")
+    assert result["plan"]["objectiveStrength"] == "max_fps"
+    recs = {r["settingId"]: r for r in result["recommendations"]}
+    assert recs[sync]["proposedValue"] == sync_off
+    assert "refresh-rate limit" in recs[sync]["whyForGoal"]
+    assert reflex not in recs
+    if mode != "fallback":
+        assert "refresh-rate limit" in result["reply"]
+        assert "Reflex" not in result["reply"]
+    draft = client.get(f"/api/proposals/{result['stagedProposalId']}").json()
+    assert any(item["settingId"] == sync and item["effectiveValue"] == sync_off for item in draft["items"])
+    assert value_of(services, game, sync) == before
+
+
 @pytest.mark.parametrize(
     ("game", "setting_id", "high", "moderate", "lowest"),
     [

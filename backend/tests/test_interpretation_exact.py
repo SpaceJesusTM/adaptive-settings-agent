@@ -1,4 +1,5 @@
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -25,6 +26,89 @@ def _apply(client, result):
     applied = client.post(f"/api/proposals/{pid}/apply", json={"itemIds": [i["id"] for i in proposal["items"]]})
     assert applied.status_code == 200, applied.text
     return applied.json()["batch"]
+
+
+@pytest.mark.parametrize("mode", ["legacy", "semantic"])
+@pytest.mark.parametrize("state", ["pending", "empty", "partially_committed"])
+@pytest.mark.parametrize("game", ["cs2", "valorant"])
+def test_exact_target_status(client, services, fake_model_holder, connected_ollama, mode, state, game):
+    services.runner.settings = replace(services.runner.settings, agent_reasoning_mode=mode)
+    set_condition(services, "adaptive", aiMode="local")
+    model = FakeChatModel(compose_payloads=[{"intent": "clarify", "reply": "Which values?"}])
+    fake_model_holder["model"] = model
+    if game == "cs2":
+        rotation, telemetry, volume, hud = (
+            "cs2.game.radar_rotating", "cs2.game.telemetry_ping", "cs2.audio.master_volume", "cs2.video.hud_edge_x",
+        )
+        initial = {rotation: "0", telemetry: "0", volume: 0.8, hud: 1.0}
+        targets = {rotation: "1", telemetry: "2", volume: 0.4}
+        rotation_command = "Enable rotating radar"
+        telemetry_command = "set Show ping to Always"
+        first = f"{rotation_command}, {telemetry_command}, and set Master Volume to 40%."
+        message = ("I'd like Master Volume at 40%, rotating radar on, Show ping on Always, and the horizontal "
+                   "HUD Edge Position at 0.85. Leave the rest alone, and please let me know which ones are set "
+                   "and which need to be set.")
+        manual = {hud: "0.85"}
+        assert_save = "Select Done in HUD Edge Positions."
+    else:
+        rotation, telemetry, volume, zoom = (
+            "val.general.rotate", "val.video.network_rtt", "val.audio.overall_volume", "val.general.minimap_zoom",
+        )
+        initial = {rotation: "rotate", telemetry: "hide", volume: 80, zoom: 0.9}
+        targets = {rotation: "fixed", telemetry: "text"}
+        rotation_command = "Switch minimap orientation to Fixed"
+        telemetry_command = "set Network RTT to Text Only"
+        first = f"{rotation_command} and {telemetry_command}."
+        message = ("I would like minimap rotation as Fixed, Network RTT as Text Only, and "
+                   "Overall Volume at 60 percent and Minimap Zoom at .7. Tell me which controls are already set "
+                   "and which still need to be set.")
+        manual = {volume: "60%", zoom: "0.7"}
+        assert_save = None
+
+    store = services.store
+    store.manual_change(game, [Change(sid, value) for sid, value in initial.items()])
+    conn = store.connect()
+    try:
+        services.profile.set_session_goal(conn, game, "Competitive graphics", ["performance"], "chat")
+    finally:
+        conn.close()
+    committed = set()
+    pending = set()
+    prior_id = None
+    if state == "pending":
+        prior_id = _turn(client, game, first)["stagedProposalId"]
+        pending = set(targets)
+    elif state == "partially_committed":
+        _apply(client, _turn(client, game, rotation_command))
+        committed = {rotation}
+        prior_id = _turn(client, game, telemetry_command)["stagedProposalId"]
+        pending = {telemetry}
+    before = {sid: value_of(services, game, sid) for sid in initial}
+    result = _turn(client, game, message)
+    reply = result["reply"]
+    newly_staged = set(targets) - committed - pending
+    assert result["provenance"]["route"] == "rules_fast_path" and not model.calls
+    assert not result["goalChanged"] and not result["clarifyingQuestion"]
+    assert {r["settingId"]: r["proposedValue"] for r in result["recommendations"]} == {
+        sid: targets[sid] for sid in newly_staged
+    }
+    assert result.get("stagedCount", 0) == len(newly_staged)
+    if prior_id:
+        assert result.get("stagedProposalId") != prior_id
+        prior = client.get(f"/api/proposals/{prior_id}").json()
+        assert {item["settingId"] for item in prior["items"] if item["status"] == "pending"} == pending
+    for sid, status in [(sid, "is already pending at") for sid in pending] + [
+        (sid, "is already") for sid in committed
+    ]:
+        assert f"{store.require_setting(game, sid).exactLabel} {status}" in reply
+    for sid in newly_staged:
+        assert f"Prepared {store.require_setting(game, sid).exactLabel} at" in reply
+    for sid, target in manual.items():
+        setting = store.require_setting(game, sid)
+        assert f"Open {setting.canonicalPath} and set {setting.exactLabel} to {target}." in reply
+    if assert_save:
+        assert assert_save in reply
+    assert {sid: value_of(services, game, sid) for sid in initial} == before
 
 
 def test_numbered_cs2_commands_manual_hud_and_targeted_restore(client, services):

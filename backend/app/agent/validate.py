@@ -158,6 +158,12 @@ def validate_draft(
             filtered.append({**base, "settingId": s.id, "kind": "invalid_value", "reason": str(exc)})
             continue
         endpoint = extreme_goal_hint(s, scope_plan.objective_strength) if scope_plan is not None else None
+        if (scope_plan is not None and scope_plan.objective_strength == "max_fps" and endpoint is None
+                and "input_latency" not in scope_plan.inferred_dimensions
+                and {hint.dimension for hint in s.goalHints} == {"input_latency"}):
+            filtered.append({**base, "settingId": s.id, "kind": "outside_requested_objective",
+                             "reason": f"{s.exactLabel} targets input latency. The request prioritizes frame rate."})
+            continue
         if endpoint is not None and not any(values_equal(value, target) for target in endpoint.prefer):
             filtered.append({**base, "settingId": s.id, "kind": "outside_requested_objective",
                              "reason": f"{s.exactLabel} has a valid option better aligned with the requested objective."})

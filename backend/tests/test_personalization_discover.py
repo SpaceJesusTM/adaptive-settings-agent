@@ -84,6 +84,22 @@ def test_discover_checked_history_is_idempotent_and_read_only(services, client):
     assert value_of(services, GAME, sid)["value"] == "0"
 
 
+def test_discover_inspects_unstaged_setting_after_objective_shift(services, client):
+    game = "valorant"
+    set_condition(services, "adaptive", aiMode="fallback", selectedGame=game)
+    performance = run_chat(client, "Help me get smoother FPS and lower input lag.", game)["result"]
+    staged = {r["settingId"] for r in performance["recommendations"]}
+    assert "val.video.material_quality" in staged
+
+    shifted = run_chat(client, "I normally prioritize FPS, but tonight I want the game to look nice.", game)["result"]
+    assert shifted["goalDimensions"] == ["visual_quality"]
+    view = client.get(f"/api/games/{game}/relevant-now").json()
+    card = next(c for c in view["items"] if c["dimension"] == "visual_quality" and c["state"] == "suggested")
+    assert card["settingId"] not in staged and card["kind"] == "inspect"
+    checked = client.post(f"/api/games/{game}/relevant-now/check", json={"checkId": card["cardId"]})
+    assert card["settingId"] not in active_ids(checked)
+
+
 @pytest.mark.parametrize("channel", ["discover", "chat"])
 def test_keybind_collision_requires_free_explicit_edit(services, client, channel):
     set_condition(services, "adaptive", aiMode="fallback", selectedGame=GAME)

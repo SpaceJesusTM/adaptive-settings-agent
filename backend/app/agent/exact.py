@@ -37,7 +37,7 @@ _PRESERVE_REST = re.compile(
 )
 _CLAUSE_START = (
     r"set|change|adjust|switch|put|display|show|enable|disable|turn|restore|revert|reset"
-    r"|keep|leave|preserve|don['’]t|do not|explain|tell me|remember"
+    r"|keep|leave|preserve|don['’]t|do not|explain|tell me|let me know|remember"
 )
 _SPLIT = re.compile(
     rf"[;!?\n]+|(?<!\w)\(\d+\)\s*|\.(?=\s|$)|,(?=\s|$)|"
@@ -45,6 +45,13 @@ _SPLIT = re.compile(
 )
 _VALUE_CONTRAST = re.compile(r"\s+(?:rather than|instead of)\s+.+$", re.I)
 _EXTRA_REQUEST = re.compile(r"\b(?:and|then|but|also)\s+\w+\s+\w+", re.I)
+_STATUS_REQUEST = re.compile(
+    r"(?:let me know|tell me) which (?:ones|settings|controls) are (?:already )?set"
+    r" and which (?:ones )?(?:still )?need to be set", re.I,
+)
+_DESIRE = re.compile(r"^i\s*(?:['’]d like|would like|want)\s+", re.I)
+_ASSIGNMENT = re.compile(r"^(.+?)\s+(?:at|to|as|should be|on)\s+(.+)$", re.I)
+_BARE_TOGGLE = re.compile(r"^(.+?)\s+(on|off)$", re.I)
 
 
 @dataclass(frozen=True)
@@ -94,20 +101,43 @@ def exact_actions(store, game: str, message: str) -> tuple[list[ExactAction], li
     """Return catalogue-grounded commands and clauses that still need interpretation."""
     actions = []
     unresolved = []
-    for part in _SPLIT.split(message.strip()):
-        clause = _PREFIX.sub("", part.strip(" ,")).strip()
+    clauses = [_PREFIX.sub("", part.strip(" ,")).strip() for part in _SPLIT.split(message.strip())]
+    reports_status = any(_STATUS_REQUEST.fullmatch(clause) for clause in clauses)
+    desired_values = False
+    for clause in clauses:
         if (
             not clause or clause.lower() in {"and", "then", "and then", "please", "thanks", "thank you"}
-            or preservation_clause(clause) or _TEMPORAL_PREFIX.fullmatch(clause)
+            or preservation_clause(clause) or _TEMPORAL_PREFIX.fullmatch(clause) or _STATUS_REQUEST.fullmatch(clause)
         ):
+            desired_values = False
             continue
         clause = _TEMPORAL_SUFFIX.sub("", clause)
+        if reports_status and (desire := _DESIRE.match(clause)):
+            desired_values = True
+            clause = clause[desire.end():]
         restore = _RESTORE.fullmatch(clause) or _RESTORE_INFORMAL.fullmatch(clause)
         command = _COMMAND.fullmatch(clause)
         toggle = _TOGGLE.fullmatch(clause)
         trailing = _TOGGLE_TRAILING.fullmatch(clause)
         term = restore[1] if restore else command[1] if command else toggle[2] if toggle else trailing[1] if trailing else ""
         setting = exact_setting(store, game, term) if term else None
+        if desired_values and setting is None:
+            for item in re.split(r"\s+and\s+", clause, flags=re.I):
+                literal = _ASSIGNMENT.fullmatch(item)
+                pair = literal or _BARE_TOGGLE.fullmatch(item)
+                control = exact_setting(store, game, pair[1]) if pair else None
+                if control:
+                    action = ExactAction(control.id, pair[2] if literal else f"turn {pair[2].lower()}",
+                                         "set" if literal else "toggle")
+                    try:
+                        _literal_value(control, action)
+                    except ValueError_:
+                        pass
+                    else:
+                        actions.append(action)
+                        continue
+                unresolved.append(item)
+            continue
         if setting is None:
             # Consume only recognized named-exclusion spans; any leftover text forces interpretation.
             spans = protected_setting_spans(store, game, clause)
@@ -198,9 +228,17 @@ def resolve_exact_actions(
     recs = []
     explanations = []
     manual_steps = []
+    reports_status = bool(_STATUS_REQUEST.search(message))
     conn = store.connect()
     try:
         values = store.flat_values(conn, game)
+        pending: dict[str, list] = {}
+        for row in conn.execute(
+            "SELECT i.setting_id, COALESCE(i.edited_value_json, i.proposed_value_json) AS target "
+            "FROM proposal_items i JOIN proposals p ON p.id = i.proposal_id "
+            "WHERE p.game = ? AND p.status = 'pending' AND i.status = 'pending'", (game,),
+        ):
+            pending.setdefault(row["setting_id"], []).append(loads(row["target"]))
         hardware = store.hardware(conn)
         locked = set(store.locks(conn, game))
         turn_protected = protected_setting_ids(store, game, message) | (extra_protected or set())
@@ -248,12 +286,19 @@ def resolve_exact_actions(
                     guidance += " Select Done in HUD Edge Positions."
                 elif setting.applyMode == "explicit":
                     guidance += " Select Apply Changes in the Video menu."
+            elif setting_id in pending:
+                if any(values_equal(target, value) for target in pending[setting_id]):
+                    guidance = f"{setting.exactLabel} is already pending at {shown} in Changes."
+                else:
+                    guidance = f"{setting.exactLabel} has a different pending value. Edit its draft in Changes to {shown}."
             else:
                 recs.append(DraftRecommendation(
                     setting_id=setting.id, proposed_value=str(value), confidence="high",
                     why_for_goal="This restores the value immediately before the last recorded change." if restore else
                     "You requested this exact setting value.",
                 ))
+                if reports_status:
+                    manual_steps.append(f"Prepared {setting.exactLabel} at {shown} for review in Changes.")
                 continue
             manual_steps.append(guidance)
             explanations.append(DraftExplanation(setting_id=setting.id, explanation=guidance))

@@ -109,6 +109,7 @@ def objective_strength(text: str, dimensions: list[str]) -> ObjectiveStrength:
 
 # The catalogue ranks ordinary compromises first. These endpoints order the controls whose rendering
 # trade-offs differ by intensity. Avoid extrapolating to resolution, frame caps or arbitrary sliders.
+FPS_VSYNC_OFF = {"cs2.video.vsync": "0", "val.video.vsync": "off"}
 _FPS_ENDPOINTS = {
     "cs2.video.msaa": "0",
     "cs2.video.global_shadow_quality": "0",
@@ -140,8 +141,10 @@ _FIDELITY_ENDPOINTS = {
 
 def extreme_goal_hint(setting: Setting, strength: ObjectiveStrength) -> GoalHint | None:
     if strength == "max_fps":
-        dimension, endpoint = "performance", _FPS_ENDPOINTS.get(setting.id)
-        why = "This is the lowest rendering-cost option for this control. It can reduce visual detail or clarity."
+        dimension, endpoint = "performance", FPS_VSYNC_OFF.get(setting.id) or _FPS_ENDPOINTS.get(setting.id)
+        why = ("Disabling V-Sync removes the refresh-rate limit imposed by display synchronization. It can cause screen tearing."
+               if setting.id in FPS_VSYNC_OFF
+               else "This is the lowest rendering-cost option for this control. It can reduce visual detail or clarity.")
     elif strength == "max_fidelity":
         dimension, endpoint = "visual_quality", _FIDELITY_ENDPOINTS.get(setting.id)
         why = "This is the highest-fidelity option for this control. It may cost rendering performance."
@@ -149,7 +152,8 @@ def extreme_goal_hint(setting: Setting, strength: ObjectiveStrength) -> GoalHint
         return None
     if endpoint is None or not any(o.value == endpoint for o in setting.validOptions or []):
         return None
-    return GoalHint(dimension=dimension, prefer=[endpoint], why=why, basis="editorial")
+    return GoalHint(dimension=dimension, prefer=[endpoint], why=why,
+                    basis="official" if setting.id in FPS_VSYNC_OFF else "editorial")
 
 
 @dataclass(frozen=True)

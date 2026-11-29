@@ -174,3 +174,27 @@ foreach ($mode in 'legacy','semantic') {
 ```
 
 Use exclusive Ollama access for the two replay runs. Results land in `measurements.json` and `study-export.json` under each artifacts directory. The script verifies the model tag and checks the scoring and committed ledger from the export. No Windows/RTX timings were collected.
+
+## November 29, 2026 post-fix verification
+
+The working tree used `9ef33bc` plus the acceptance fixes. Legacy remains the study default.
+
+| Command (repository root unless indicated) | Result |
+| --- | --- |
+| `.venv/bin/python -m pytest backend/tests -o addopts='' -q` | 197 passed in 15.62 s. Twelve exact-status cases covered CS2 and VALORANT with pending, empty and partially committed setups in both reasoning modes. Six maximum-FPS cases covered both games in legacy, semantic and fallback modes. |
+| `npm test -- --run && npm run build` (frontend) | 36 passed across three test files. Production build passed. |
+| `.venv/bin/python scripts/run_audit_benchmark.py --repo . --mode fallback --out <temp>/frozen.json` | 97/100 passed across 42 groups and 57 turns. Zero model calls, harness errors or unauthorized writes. The objective-shift check now passes. Two frozen onboarding assertions conflict with the approved Discover behavior. The mixed B2 score remains 7/8, as at the published baseline. [Frozen audit deltas](frozen_benchmark_deltas.md) |
+| `.venv/bin/python scripts/study_rehearsal.py` | Eight tasks completed, eight committed snapshots reconstructed and zero AI runs. |
+
+The exact-status tests supplied fake local models and verified that fully resolved requests used the catalogue fast path. They checked the new draft items, committed values and revisions, existing drafts, canonical manual paths, exact targets and HUD Done. The FPS tests verified a reviewable V-Sync Off/Disabled item with the refresh-limit rationale, and no Reflex change for an FPS-only request. Mixed performance and visibility remains covered by the frozen audit. The fake cross-game selector tests verified `model_cross_game_selection`, one model call and consistent latency in both provenance and run validation.
+
+The targeted legacy recheck used disposable CS2 databases on the same Mac and the same Ollama model settings as above. The FPS recheck seeded enabled V-Sync, disabled Reflex and several graphics controls directly. It exercised the chat and proposal APIs in a developer workspace.
+
+| Turn | Route | Run latency | Model calls (input/output tokens) | Result |
+| --- | --- | --- | --- | --- |
+| B3 original | `rules_fast_path` | 5 ms | 0 | Staged Radar Is Rotating Yes, Show ping Always and Master Volume 40%. Gave the manual Horizontal Adjustment path, 0.85 and Done. |
+| B3 status follow-up | `rules_fast_path` | 3 ms | 0 | Reported all three pending values, staged zero new items and repeated the exact HUD path, target and Done. |
+| CS2 maximum FPS, first recheck | `legacy_model` | 110.672 s | 1 (3,033/1,122) | Eleven draft items included V-Sync Disabled with the refresh-rate rationale. Validation omitted Reflex, but the model's reply still claimed it was included. The final implementation builds this summary from validated recommendations. |
+| CS2 maximum FPS, final recheck | `legacy_model` | 92.594 s | 1 (2,784/1,105) | Eleven draft items included V-Sync Disabled. The reply explained the refresh-rate limit and tearing trade-off. Validation filtered the Reflex suggestion, the FSR Ultra Quality target and the out-of-scope Game telemetry option. |
+
+The four targeted turns preserved committed values and revisions. Both Gemma calls completed without timeout or fallback. The Ollama lock was released after each run.

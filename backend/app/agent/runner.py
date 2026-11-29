@@ -502,7 +502,8 @@ class AgentRunner:
 
         ranked = eligible
         status = "succeeded"
-        provenance: dict[str, Any] = {"source": "rules", "model": None, "indicator": "Catalogue and history"}
+        provenance: dict[str, Any] = {"source": "rules", "model": None, "indicator": "Catalogue and history",
+                                      "route": "rules_cross_game"}
         if ai_mode != "fallback" and stage and len(eligible) > 1:
             probe = await probe_ollama(self.settings)
             if probe["state"] == "connected":
@@ -519,7 +520,8 @@ class AgentRunner:
                         order = {r.setting_id: pos for pos, r in enumerate(decision.recommendations)}
                         ranked = sorted(eligible, key=lambda item: order.get(item["settingId"], len(order)))
                         provenance = {"source": "ai", "model": model_label(probe), "modelTag": self.settings.ollama_model,
-                                      "indicator": describe_status(probe, ai_mode)["indicator"]}
+                                      "indicator": describe_status(probe, ai_mode)["indicator"],
+                                      "route": "model_cross_game_selection"}
                     else:
                         status = "fallback"
                         provenance["fallbackReason"] = "The local model did not return a valid selection."
@@ -533,7 +535,7 @@ class AgentRunner:
             status = "fallback"
             provenance["fallbackReason"] = "Fallback mode is selected in the research controls."
         if status == "fallback":
-            provenance.update(source="fallback", indicator="Offline catalogue and history")
+            provenance.update(source="fallback", indicator="Offline catalogue and history", route="fallback_cross_game")
 
         chosen = ranked[:cap] if stage else []
         transfers = {r["settingId"]: r for r in chosen}

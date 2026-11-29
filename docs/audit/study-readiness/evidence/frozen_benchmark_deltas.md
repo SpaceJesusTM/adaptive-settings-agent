@@ -1,0 +1,12 @@
+# Frozen audit deltas
+
+November 29, 2026. The post-fix fallback run passed 97 of 100 checks across 42 groups and 57 chat turns. It recorded zero harness errors, zero model calls and zero turns with unauthorized writes. The published baseline at `4f6791b` passed 99 of 100. All frozen assertions are intact.
+
+| Frozen check | Old expectation | Post-fix behavior and disposition |
+| --- | --- | --- |
+| `b_objective_shift / discover_tracks_current_objective` | Discover shows a visual-quality card after the temporary switch from FPS. | **Pass.** The aligned-inspection fallback had selected Material Quality, whose pending item caused Discover to hide the card. It now skips pending controls and surfaces Cast Shadows for this fixture. Brief §7.2 keeps staged controls out of active Discover. |
+| `a1_b1_onboarding / proactive_use_of_manual_history` | Sensitivity, microphone and ping appear as inspection cards grounded in VALORANT edits. | **Expected failure.** Discover shows all three as stageable changes with source evidence. The microphone card identifies the Buy Menu collision and requires resolution before Apply. Brief §6.2 approves staging concrete personal-control transfers, and §6.1 approves ranking useful suggestions across categories. |
+| `a1_b1_onboarding / review_and_mark_without_copying` | Mark the microphone inspection checked and verify the committed CS2 values are unchanged. | **Expected failure.** The microphone transfer offers Prepare for review under brief §6.2. Staging leaves committed values untouched and moves the card to Changes under §7.2. Inspections still support Mark checked and leave active Discover when checked. |
+| `b2 / all_pilot_criteria_full_credit` | All eight mixed-objective criteria receive full credit. | **Baseline failure.** The score remains 7/8. Medium Shadows and Medium Particle Detail earn half credit each. The maximum-FPS change applies to the explicit extreme objective. |
+
+The microphone harness crashed when it unconditionally read `checkId` from a stageable card. The harness now follows the frontend action contract. It calls Mark checked for inspection cards, using `checkId`, then `ruleId`, then `cardId`. For a change card it leaves the checked result empty. The original conjunction requiring a checked microphone card and unchanged values still runs. The stage action uses `cardId`. Tests exercise both the microphone staging path and checking an inspection with `cardId`.

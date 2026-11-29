@@ -44,7 +44,7 @@ from .prompts import (
 )
 from .schemas import AssistantDraft, BatchDraft, DraftRecommendation
 from .scope import ScopePlan
-from .objective import Objective, objective_takes_precedence, prepare_objective, quoted_as_example
+from .objective import FPS_VSYNC_OFF, Objective, objective_takes_precedence, prepare_objective, quoted_as_example
 from .decisions import (
     apply_interpretation, ground_draft_recommendations, interpret, model_exact_actions, numbered_clauses, select_candidates,
 )
@@ -637,6 +637,19 @@ def build_turn_graph(
                 "Explicit catalogue operations within a mixed request.", [],
             )
         audit = state["audit"]
+        if draft is not None and scope_plan.auto_stage and scope_plan.objective_strength == "max_fps":
+            # A refresh-rate limit directly conflicts with this objective. Keep the
+            # catalogue-backed change even if model composition omitted it.
+            sync = next((row for row in audit["candidates"] if row["settingId"] in FPS_VSYNC_OFF), None)
+            if sync is not None:
+                draft = draft.model_copy(update={"intent": "recommend", "recommendations": [
+                    DraftRecommendation(
+                        setting_id=sync["settingId"], proposed_value=str(sync["targetValue"]),
+                        why_for_goal=sync["why"], tradeoff_note=sync["tradeoff"],
+                        goal_dimension=sync["dimension"], confidence="high",
+                    ),
+                    *(r for r in draft.recommendations if r.setting_id != sync["settingId"]),
+                ]})
         validated = (
             validate_draft(
                 store,
@@ -657,6 +670,13 @@ def build_turn_graph(
         if state.get("clarified") is not None or (state.get("partial_exact") is not None and validated is not None):
             feedback = None
         if validated is not None:
+            if scope_plan.objective_strength == "max_fps" and scope_plan.auto_stage:
+                recommendations = validated["recommendations"]
+                sync_rec = next((r for r in recommendations if r["settingId"] in FPS_VSYNC_OFF), None)
+                if sync_rec or any(f["kind"] == "outside_requested_objective" for f in validated["filtered"]):
+                    summary = ("Prepared a draft for maximum FPS. Review it in Changes."
+                               if recommendations else "I found no eligible changes for this frame-rate goal.")
+                    validated["reply"] = f"{summary} {sync_rec['whyForGoal']}" if sync_rec else summary
             partial = bool(state.get("batch_partial", False))
             completed = int(state.get("batches_completed", 1))
             total = int(state.get("batches_total", 1))

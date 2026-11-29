@@ -87,6 +87,9 @@ def test_walkthrough_chat_retrieves_and_stages_grounded_candidates(walkthrough, 
     run = run_chat(client, query)
     result = run["result"]
     assert run["status"] == "succeeded"
+    assert run["validation"]["route"] == result["provenance"]["route"] == "model_cross_game_selection"
+    assert run["validation"]["modelCallCount"] == result["provenance"]["modelCallCount"] == 1
+    assert run["validation"]["latencyMs"] == result["provenance"]["latencyMs"] == run["latencyMs"]
     assert any(tool["tool"] == "compare_cross_game_settings" and tool["eligibleSettings"] >= 5
                for tool in run["toolCalls"])
     assert result["stagedCount"] == 4

@@ -319,7 +319,10 @@ def onboarding(s):
             and comp.get("targetGame") == CS and isinstance(value, (int, float)) and abs(value - 1.273) < 0.015
             and "dpi" in " ".join(conversion.get("assumptions") or []).lower(), conversion)
     ptt = next((c for c in cards if c["settingId"] == "cs2.kbmouse.key_mic"), None)
-    checked = [] if not ptt else s.request("POST", "/games/cs2/relevant-now/check", {"checkId": ptt["checkId"]})["items"]
+    checked = []
+    if ptt and ptt["kind"] == "inspect":
+        check_id = ptt.get("checkId") or ptt.get("ruleId") or ptt["cardId"]
+        checked = s.request("POST", "/games/cs2/relevant-now/check", {"checkId": check_id})["items"]
     s.check("review_and_mark_without_copying", any(c["settingId"] == "cs2.kbmouse.key_mic"
                                                    and c["state"] == "checked" for c in checked)
             and s.values(CS) == before_cs)

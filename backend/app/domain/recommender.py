@@ -872,7 +872,7 @@ class RelevantNowService:
         return {**card, "state": state, "liveValue": cur, "liveDisplay": display_value(s, cur)}
 
     def _aligned_inspection(
-        self, conn: sqlite3.Connection, game: str, goal: dict[str, Any], protected: set[str],
+        self, conn: sqlite3.Connection, game: str, goal: dict[str, Any], excluded: set[str],
     ) -> Optional[dict[str, Any]]:
         """Offer one read-only learning opportunity when there is no eligible goal change."""
         values = self.store.flat_values(conn, game)
@@ -880,7 +880,7 @@ class RelevantNowService:
         sess_id = self.store.session(conn)["sessionId"]
         dimensions = set(goal["dimensions"])
         for setting in self.store.registry.settings(game):
-            if setting.id in protected or setting.controlType == "preset" or availability_problem(
+            if setting.id in excluded or setting.controlType == "preset" or availability_problem(
                 self.store.registry, setting, values, hardware,
             ):
                 continue
@@ -1055,10 +1055,10 @@ class RelevantNowService:
             selected = self._utility_selection(conn, game, weights, objectives, protected, followup_cards + goal_cards + ob_cards)
             if selected or not objectives:
                 return selected
-            aligned = self._aligned_inspection(conn, game, objectives[0], protected)
+            aligned = self._aligned_inspection(conn, game, objectives[0], protected | conn_pending)
             return [aligned] if aligned else []
         if objectives and not (goal_cards or followup_cards or ob_cards):
-            aligned = self._aligned_inspection(conn, game, objectives[0], protected)
+            aligned = self._aligned_inspection(conn, game, objectives[0], protected | conn_pending)
             if aligned:
                 return [aligned]
         merged: list[dict[str, Any]] = []
