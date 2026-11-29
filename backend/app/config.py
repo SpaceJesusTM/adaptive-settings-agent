@@ -87,6 +87,8 @@ class Settings:
     agent_fast_path: bool = True
     agent_reasoning_mode: str = "legacy"
     agent_discovery_policy: str = "current"
+    # How long Ollama keeps the model resident after each request (Ollama duration string, e.g. "15m", "2h").
+    ollama_keep_alive: str = "15m"
 
     @property
     def backend_connect_host(self) -> str:
@@ -131,4 +133,5 @@ def get_settings() -> Settings:
         agent_fast_path=_bool("AGENT_FAST_PATH", True),
         agent_reasoning_mode=reasoning_mode if reasoning_mode in {"legacy", "compact", "semantic"} else "legacy",
         agent_discovery_policy="utility" if os.environ.get("AGENT_DISCOVERY_POLICY") == "utility" else "current",
+        ollama_keep_alive=os.environ.get("OLLAMA_KEEP_ALIVE", "").strip() or "15m",
     )

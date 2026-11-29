@@ -781,7 +781,7 @@ def make_chat_models(settings) -> tuple[Any, Any]:
         temperature=settings.ollama_temperature,
         num_ctx=settings.ollama_num_ctx,
         reasoning=settings.ollama_think,
-        keep_alive="15m",
+        keep_alive=settings.ollama_keep_alive,
         client_kwargs={"timeout": settings.ollama_timeout_s},
         async_client_kwargs={"timeout": settings.ollama_timeout_s},
     )
