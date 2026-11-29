@@ -150,6 +150,7 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
         <>
           <fieldset disabled={busy}>
             <legend>Task attempts</legend>
+            {study.timeCapsEnforced === false ? <p>Time caps: disabled</p> : null}
             <label>Task <select aria-label="Task" value={taskId} onChange={(event) => {
               setTaskId(event.target.value);
               clearSetup();

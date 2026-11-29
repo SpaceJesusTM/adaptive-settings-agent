@@ -19,13 +19,14 @@ const base = {
   attemptId: "attempt-test", workspaceId: "attempt-test", studyId: "study-test", taskId: "A1", game: "valorant",
 } as const;
 
-function mockFlow(initial: Attempt["status"], capMs = 60_000) {
+function mockFlow(initial: Attempt["status"], capMs: number | null = 60_000) {
   let status = initial;
   const serverTime = Date.now();
   const state = () => ({
     ...base, status, serverNow: new Date(serverTime).toISOString(),
     startedAt: status === "prepared" ? null : new Date(serverTime).toISOString(),
-    deadlineAt: status === "in_progress" ? new Date(serverTime + capMs).toISOString() : null,
+    timeCapsEnforced: capMs === null ? false : undefined,
+    deadlineAt: status === "in_progress" && capMs !== null ? new Date(serverTime + capMs).toISOString() : null,
   });
   const fetchMock = vi.fn(async (path: string, options: RequestInit) => {
     if (path.endsWith("/protocol")) return Response.json({ version: "v1", tasks: [task] });
@@ -65,9 +66,11 @@ describe("study orchestration", () => {
     render(flow());
     const start = await screen.findByRole("button", { name: "Start task" });
     expect(screen.getByText(task.instruction)).toBeVisible();
+    expect(screen.getByText("Time limit 1 min")).toBeVisible();
     expect(fetch.mock.calls.some(([path]) => path.endsWith("/start"))).toBe(false);
     fireEvent.click(start);
     expect(await screen.findByRole("button", { name: "Simulator control" })).toBeVisible();
+    expect(screen.getByLabelText("Time remaining")).toBeVisible();
     expect(within(screen.getByRole("region", { name: "Current task" })).getByText(task.instruction)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "I'm done" }));
     expect(fetch.mock.calls.some(([path]) => path.endsWith("/finish"))).toBe(false);
@@ -77,6 +80,28 @@ describe("study orchestration", () => {
     const request = fetch.mock.calls.find(([path]) => path.endsWith("/start"))?.[1];
     expect(new Headers(request?.headers).get("X-GamePlan-Workspace")).toBe(base.attemptId);
     expect(JSON.parse(String(request?.body))).toHaveProperty("clientWindowId");
+  });
+
+  it("hides the cap on uncapped instructions and resumed tasks while allowing confirmed Finish", async () => {
+    window.history.replaceState(null, "", "/?study=study-test&attempt=attempt-test");
+    const fetch = mockFlow("prepared", null);
+    const view = render(flow());
+    const start = await screen.findByRole("button", { name: "Start task" });
+    expect(screen.queryByText(/time limit|1 min/i)).toBeNull();
+    fireEvent.click(start);
+    expect(await screen.findByRole("button", { name: "Simulator control" })).toBeVisible();
+    view.unmount();
+    render(flow());
+    expect(await screen.findByRole("button", { name: "Simulator control" })).toBeVisible();
+    expect(screen.queryByLabelText("Time remaining")).toBeNull();
+    expect(screen.queryByText(/time limit|1 min|time is up|time caps/i)).toBeNull();
+    act(() => useAppStore.setState({ experimenterMode: true }));
+    expect(screen.getByText("Time caps: disabled")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "I'm done" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm finish" }));
+    expect(await screen.findByRole("heading", { name: "Task finished" })).toBeVisible();
+    const finishes = fetch.mock.calls.filter(([path]) => path.endsWith("/finish"));
+    expect(finishes.map(([, request]) => JSON.parse(String(request.body)).reason)).toEqual(["declared"]);
   });
 
   it("resumes from the server without starting twice and submits the cap once", async () => {

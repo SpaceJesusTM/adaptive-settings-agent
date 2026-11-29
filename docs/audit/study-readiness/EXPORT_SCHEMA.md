@@ -19,6 +19,8 @@ Download the experimenter JSON at `GET /api/study/studies/{studyId}/export`. CSV
 
 Study API payloads use camel case. Raw event and database rows retain SQL column names. Fields ending in `_json` carry JSON strings. CSV serializes structured cells as JSON text and prefixes formula-like scalar text with a single quote.
 
+The manifest records `timeCapsEnforced` (boolean) and `timeCapsMode` (`enforced` or `disabled`) from study creation. JSON attempt records also carry `timeCapsEnforced`. Older studies default to `enforced`. In disabled mode the researcher manages session length, the attempt's `deadlineAt` is null (an empty CSV cell), and `elapsedMs` is the wall-clock difference from `startedAt` to `finishedAt`, including any AI wait. A completed attempt may exceed the protocol's `capSeconds` and `timed_out` cannot occur in this mode.
+
 ## Event fields and sources
 
 - `seq` is append order. `event_id` identifies the event and `ts_utc` is server UTC. `client_ts` is the supplied UI timestamp. `client_event_id` is globally unique when supplied and repeats are deduplicated. `client_window_id` comes from the input event, lifecycle request, or `X-GamePlan-Client-Window`.

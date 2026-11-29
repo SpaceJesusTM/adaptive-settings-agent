@@ -284,15 +284,23 @@ def verify(export, db_root, root):
     if not directory.is_dir():
         directory = db_root
     study_path = directory.parent / "study.db"
-    study = database(study_path, ["attempts", "snapshots", "scores", "study_events", "notes", "assessments"]) if study_path.exists() else None
+    study = database(study_path, ["studies", "attempts", "snapshots", "scores", "study_events", "notes", "assessments"]) if study_path.exists() else None
     disk_attempts = {r["attempt_id"]: r for r in study["attempts"]} if study else {}
     disk_scores = {r["attempt_id"]: json.loads(r["score_json"]) for r in study["scores"]} if study else {}
     disk_snapshots = {r["snapshot_id"]: r for r in study["snapshots"]} if study else {}
     platform_scores = {s["attemptId"]: s for s in export["scores"]}
     problems = []
-    if export["protocol"] != protocol or export["manifest"]["rubricVersion"] != rubric["version"]:
+    manifest = export["manifest"]
+    caps_enforced = manifest.get("timeCapsEnforced", True)
+    mode = "enforced" if caps_enforced else "disabled"
+    if not isinstance(caps_enforced, bool) or manifest.get("timeCapsMode", mode) != mode:
+        problems.append("Invalid time caps mode in the export manifest")
+    if export["protocol"] != protocol or manifest["rubricVersion"] != rubric["version"]:
         problems.append("Protocol definition or rubric version mismatch")
     if study:
+        stored = next((json.loads(row["manifest_json"]) for row in study["studies"] if row["study_id"] == study_id), None)
+        if stored is None or stored.get("timeCapsEnforced", True) != caps_enforced:
+            problems.append("Exported time caps mode differs from study.db")
         study_events = [event for event in study["study_events"] if event["study_id"] == study_id]
         if export["events"] != study_events:
             problems.append("Exported study event rows differ from study.db")
@@ -379,10 +387,15 @@ def verify(export, db_root, root):
                                 or not source.get("batchId")
                                 or carried.get(source["settingId"]) != source["value"]):
                             errors.append(f"Unlinked cross-game evidence in {run['id']}")
-        start, end, deadline = map(timestamp, (attempt["startedAt"], attempt["finishedAt"], attempt["deadlineAt"]))
+        start, end = map(timestamp, (attempt["startedAt"], attempt["finishedAt"]))
+        deadline_at = attempt["deadlineAt"]
         elapsed = (end - start) // timedelta(milliseconds=1)
-        if (elapsed != attempt["elapsedMs"] or deadline - start != timedelta(seconds=task["capSeconds"])
-                or not start <= end <= deadline):
+        if caps_enforced:
+            deadline = timestamp(deadline_at) if deadline_at is not None else None
+            valid_cap = deadline is not None and deadline - start == timedelta(seconds=task["capSeconds"]) and end <= deadline
+        else:
+            valid_cap = deadline_at is None and attempt["status"] != "timed_out" and attempt["finishReason"] != "cap"
+        if elapsed != attempt["elapsedMs"] or end < start or not valid_cap:
             errors.append("Elapsed time, cap or finish is inconsistent")
         starts = [e for e in events if e["type"] == "attempt_started"]
         finishes = [e for e in events if e["type"] == "attempt_finished"]

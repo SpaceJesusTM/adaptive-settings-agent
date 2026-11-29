@@ -24,6 +24,7 @@ export interface Attempt {
   workspaceId: string;
   game: GameId;
   status: AttemptStatus;
+  timeCapsEnforced?: boolean;
   startedAt?: string | null;
   deadlineAt?: string | null;
   finishedAt?: string | null;
@@ -44,6 +45,7 @@ export interface StudySummary {
 }
 export interface Study extends StudySummary {
   freeWorkspaceId: string;
+  timeCapsEnforced?: boolean;
   tasks: StudyTask[];
 }
 

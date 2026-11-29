@@ -255,6 +255,9 @@ def export_study(manager, study_id):
     by_attempt = {}
     for snapshot in snapshots:
         by_attempt.setdefault(snapshot["attemptId"], {})[snapshot["phase"]] = snapshot
+    manifest = loads(study["manifest_json"])
+    time_caps_enforced = manifest.setdefault("timeCapsEnforced", True)
+    manifest.setdefault("timeCapsMode", "enforced" if time_caps_enforced else "disabled")
     for attempt in attempts:
         workspace = Workspace.from_attempt(attempt)
         attempt_id = workspace.id
@@ -265,7 +268,7 @@ def export_study(manager, study_id):
              "workspaceId": attempt_id, "game": attempt["game"], "condition": attempt["condition"]},
             tables, [e for e in events if e["attempt_id"] == attempt_id]))
         dependencies[attempt_id] = loads(attempt["dependency_json"])
-        view = manager.attempt_view(attempt, experimenter=True)
+        view = manager.attempt_view(attempt, experimenter=True, time_caps_enforced=time_caps_enforced)
         view.pop("serverNow")
         start, end = parse_time(attempt["started_at"]), parse_time(attempt["finished_at"])
         view.update(createdAt=attempt["created_at"], restartReason=attempt["restart_reason"], createdBy=attempt["created_by"],
@@ -278,7 +281,6 @@ def export_study(manager, study_id):
             if "final" in pair else None
         )
 
-    manifest = loads(study["manifest_json"])
     current = manager.manifest()
     manifest.update(format="gameplan-study", exportVersion="v1", exportedAt=at, dataKind=study["data_kind"],
                     gitCommitAtExport=current["gitCommit"], buildSourceAtExport=current["buildSource"],

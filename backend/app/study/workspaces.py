@@ -131,10 +131,12 @@ class WorkspaceManager:
 
         def guarded(conn, game, *, run_id, **kwargs):
             attempt = self.attempt(workspace.id)
-            if attempt["status"] == "in_progress" and stamp() < attempt["deadline_at"]:
+            deadline = attempt["deadline_at"]
+            if attempt["status"] == "in_progress" and (deadline is None or stamp() < deadline):
                 return stage(conn, game, run_id=run_id, **kwargs)
+            event_type = "ai_proposal_blocked_after_deadline" if deadline else "ai_proposal_blocked_after_finish"
             with self.repo.connect(write=True) as study_conn:
-                record_event(study_conn, workspace, event_type="ai_proposal_blocked_after_deadline", actor="system",
+                record_event(study_conn, workspace, event_type=event_type, actor="system",
                              source="lifecycle", correlation_id=run_id, payload={"runId": run_id, "status": attempt["status"]})
             return {"proposalId": None, "stagedCount": 0, "alreadyPendingCount": 0, "idempotentReplay": False}
 
@@ -150,6 +152,8 @@ class WorkspaceManager:
             self._arm(attempt["attempt_id"], attempt["deadline_at"])
 
     def _arm(self, attempt_id, deadline_at):
+        if deadline_at is None:
+            return
         loop = asyncio.get_running_loop()
         remaining = (datetime.fromisoformat(deadline_at) - repository.clock()).total_seconds()
         # Re-evaluated every tick against the wall-clock deadline, so a suspended process or a clock change cannot defer expiry.
@@ -216,6 +220,8 @@ class WorkspaceManager:
                 "AGENT_REASONING_MODE": settings.agent_reasoning_mode,
                 "AGENT_DISCOVERY_POLICY": settings.agent_discovery_policy,
                 "storeChatHistory": settings.store_chat_history,
+                "timeCapsEnforced": settings.study_time_caps_enforced,
+                "timeCapsMode": "enforced" if settings.study_time_caps_enforced else "disabled",
                 "scenarios": {s: {"simulatedHardware": {**DEFAULT_HARDWARE, **load_scenario(settings.scenario_dir, s).get("hardware", {})}}
                               for s in sorted(scenarios)}}
 
@@ -244,8 +250,9 @@ class WorkspaceManager:
 
     def study_view(self, study_id, *, experimenter=False):
         study = self.study(study_id)
+        time_caps_enforced = loads(study["manifest_json"]).get("timeCapsEnforced", True)
         view = dict(studyId=study_id, participantId=study["participant_id"], protocolVersion=study["protocol_version"],
-                    createdAt=study["created_at"], dataKind=study["data_kind"],
+                    createdAt=study["created_at"], dataKind=study["data_kind"], timeCapsEnforced=time_caps_enforced,
                     freeWorkspaceId=f"free:{study_id}", tasks=[])
         attempts = self.repo.rows("SELECT * FROM attempts WHERE study_id = ? ORDER BY rowid", (study_id,))
         unavailable_tasks = {row["task_id"] for row in self.repo.rows(
@@ -253,7 +260,8 @@ class WorkspaceManager:
         )}
         for task in self.tasks.values():
             matching = [a for a in attempts if a["task_id"] == task["taskId"]]
-            views = [self.attempt_view(a, experimenter=experimenter) for a in matching]
+            views = [self.attempt_view(a, experimenter=experimenter, time_caps_enforced=time_caps_enforced)
+                     for a in matching]
             status = matching[-1]["status"] if matching else "not_started"
             if task["taskId"] in unavailable_tasks:
                 status = "unavailable"
@@ -262,12 +270,14 @@ class WorkspaceManager:
                                       currentAttemptId=matching[-1]["attempt_id"] if matching else None))
         return view
 
-    @staticmethod
-    def attempt_view(attempt, *, experimenter=False, dependency=False):
+    def attempt_view(self, attempt, *, experimenter=False, dependency=False, time_caps_enforced=None):
+        if time_caps_enforced is None:
+            study = self.study(attempt["study_id"])
+            time_caps_enforced = loads(study["manifest_json"]).get("timeCapsEnforced", True)
         view = dict(attemptId=attempt["attempt_id"], studyId=attempt["study_id"], taskId=attempt["task_id"],
                     workspaceId=attempt["attempt_id"], game=attempt["game"], status=attempt["status"],
                     startedAt=attempt["started_at"], deadlineAt=attempt["deadline_at"], finishedAt=attempt["finished_at"],
-                    serverNow=stamp(), finishReason=attempt["finish_reason"])
+                    serverNow=stamp(), finishReason=attempt["finish_reason"], timeCapsEnforced=time_caps_enforced)
         if experimenter:
             view["condition"] = attempt["condition"]
         if dependency:
@@ -455,7 +465,8 @@ class WorkspaceManager:
         if workspace.attempt_id is None:
             return None
         attempt = self.attempt(workspace.id)
-        if attempt["status"] == "in_progress" and stamp() >= attempt["deadline_at"]:
+        deadline = attempt["deadline_at"]
+        if attempt["status"] == "in_progress" and deadline is not None and stamp() >= deadline:
             return await self.finish(workspace, "cap", "system", None)
         return attempt
 
@@ -465,7 +476,11 @@ class WorkspaceManager:
             return attempt
         now = repository.clock()
         started = stamp(now)
-        deadline = stamp(now + timedelta(seconds=self.task(workspace.task_id)["capSeconds"]))
+        study = self.study(workspace.study_id)
+        # The persisted deadline carries the study's timing mode into every in-progress attempt.
+        deadline = None
+        if loads(study["manifest_json"]).get("timeCapsEnforced", True):
+            deadline = stamp(now + timedelta(seconds=self.task(workspace.task_id)["capSeconds"]))
         with self.repo.connect(write=True) as conn:
             conn.execute("UPDATE attempts SET status='in_progress', started_at=?, deadline_at=? WHERE attempt_id=?",
                          (started, deadline, workspace.id))

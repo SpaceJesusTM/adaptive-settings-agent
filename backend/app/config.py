@@ -89,6 +89,7 @@ class Settings:
     agent_discovery_policy: str = "current"
     # How long Ollama keeps the model resident after each request (Ollama duration string, e.g. "15m", "2h").
     ollama_keep_alive: str = "15m"
+    study_time_caps_enforced: bool = True
 
     @property
     def backend_connect_host(self) -> str:
@@ -110,6 +111,7 @@ def get_settings() -> Settings:
     if not origins:
         origins = [f"http://127.0.0.1:{frontend_port}", f"http://localhost:{frontend_port}"]
     reasoning_mode = os.environ.get("AGENT_REASONING_MODE", "legacy").strip().lower()
+    time_caps_mode = os.environ.get("STUDY_TIME_CAPS", "enforced").strip().lower()
     return Settings(
         project_root=PROJECT_ROOT,
         catalog_dir=data_dir / "catalogs",
@@ -134,4 +136,5 @@ def get_settings() -> Settings:
         agent_reasoning_mode=reasoning_mode if reasoning_mode in {"legacy", "compact", "semantic"} else "legacy",
         agent_discovery_policy="utility" if os.environ.get("AGENT_DISCOVERY_POLICY") == "utility" else "current",
         ollama_keep_alive=os.environ.get("OLLAMA_KEEP_ALIVE", "").strip() or "15m",
+        study_time_caps_enforced=time_caps_mode not in {"disabled", "off", "false", "0"},
     )

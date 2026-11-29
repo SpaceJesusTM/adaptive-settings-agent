@@ -170,7 +170,6 @@ export function AttemptFlow({ attemptId, renderPlatform }: {
     }).catch((err) => { if (!cancelled) setError(statusError(err)); });
     const onEnded = () => void reload(true);
     const onFocus = () => void reload();
-    const tick = window.setInterval(() => setNow(Date.now()), 1000);
     const poll = window.setInterval(onFocus, 5000);
     const unsubscribe = subscribeSync((message) => {
       if (message.type === "study_attempt_finished" && message.attemptId === attemptId) onEnded();
@@ -181,7 +180,6 @@ export function AttemptFlow({ attemptId, renderPlatform }: {
     return () => {
       cancelled = true;
       unsubscribe();
-      window.clearInterval(tick);
       window.clearInterval(poll);
       window.removeEventListener("study-attempt-ended", onEnded);
       window.removeEventListener("focus", onFocus);
@@ -218,11 +216,18 @@ export function AttemptFlow({ attemptId, renderPlatform }: {
     }
   };
 
-  const runningDeadline = attempt?.status === "in_progress" ? attempt.localDeadline : undefined;
+  const timeCapsDisabled = attempt?.timeCapsEnforced === false;
+  const runningDeadline = attempt?.status === "in_progress" && !timeCapsDisabled ? attempt.localDeadline : undefined;
   useEffect(() => {
     if (runningDeadline === undefined || !Number.isFinite(runningDeadline)) return;
-    const timeout = window.setTimeout(() => setNow(Date.now()), Math.max(0, runningDeadline - Date.now()));
-    return () => window.clearTimeout(timeout);
+    const updateNow = () => setNow(Date.now());
+    updateNow();
+    const tick = window.setInterval(updateNow, 1000);
+    const timeout = window.setTimeout(updateNow, Math.max(0, runningDeadline - Date.now()));
+    return () => {
+      window.clearInterval(tick);
+      window.clearTimeout(timeout);
+    };
   }, [runningDeadline]);
   const expired = runningDeadline !== undefined && now >= runningDeadline;
   const capSent = useRef(false);
@@ -261,7 +266,7 @@ export function AttemptFlow({ attemptId, renderPlatform }: {
           <h1>{ended ? expired || attempt.status === "timed_out" ? "Time is up" : "Task finished" : task.name}</h1>
           {ended ? <p>Your settings for this task are locked.</p> : <>
             <p className="study-instructions">{task.instruction}</p>
-            <p>Time limit {task.capSeconds >= 60 ? `${Math.floor(task.capSeconds / 60)} min ` : ""}{task.capSeconds % 60 ? `${task.capSeconds % 60} sec` : ""}</p>
+            {!timeCapsDisabled ? <p>Time limit {task.capSeconds >= 60 ? `${Math.floor(task.capSeconds / 60)} min ` : ""}{task.capSeconds % 60 ? `${task.capSeconds % 60} sec` : ""}</p> : null}
             <button className="btn btn-primary" disabled={busy || !ready || !available} onClick={() => void act()}>{ready ? "Start task" : "Loading settings…"}</button>
           </>}
           {error || fatal ? <p role="alert">{error || fatal}</p> : null}
@@ -280,7 +285,7 @@ export function AttemptFlow({ attemptId, renderPlatform }: {
     );
   }
 
-  const seconds = Math.max(0, Math.ceil((attempt.localDeadline - now) / 1000));
+  const seconds = Math.max(0, Math.ceil(((runningDeadline ?? Infinity) - now) / 1000));
   return renderPlatform(
     <section className="task-card" aria-label="Current task">
       <details open>
@@ -289,6 +294,7 @@ export function AttemptFlow({ attemptId, renderPlatform }: {
       </details>
       <div className="task-actions">
         {Number.isFinite(seconds) ? <time aria-label="Time remaining">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}</time> : null}
+        {experimenter && timeCapsDisabled ? <span>Time caps: disabled</span> : null}
         {confirmation ? <>
           <span>Finish this task?</span>
           <button className="btn btn-primary" disabled={busy} onClick={() => void act("declared")}>Confirm finish</button>
