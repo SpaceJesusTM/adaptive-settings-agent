@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from ..catalog.loader import value_in_domain
 from ..domain.crosshair import sync_active_profile_tx
 from ..domain.db import dumps, loads, new_id, write_tx
+from ..domain.observations import STUDY_INSPECTION_KIND
 from ..domain.scenarios import reset
 from ..domain.values import normalize_value, values_equal
 
@@ -103,7 +105,66 @@ def copy_events(conn, events, session_id):
     return mapping
 
 
-def initialize(services, task, rules, carried, history, at):
+TASK_BOUNDARY_KEY = "study_task_boundary"
+
+
+def record_task_boundary(conn, task, mapping):
+    """Mark copied prerequisite batches so recovery can refer to the whole preceding task."""
+    if not mapping:
+        return
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)",
+        (TASK_BOUNDARY_KEY, dumps({
+            "sourceTaskId": task["dependency"]["taskId"], "rule": task["dependency"]["rule"],
+            "batchIds": list(dict.fromkeys(m["batchId"] for m in mapping)),
+            "sourceBatchIds": list(dict.fromkeys(m["sourceBatchId"] for m in mapping)),
+        })),
+    )
+
+
+def copy_study_inspections(conn, store, session_id, repo, source):
+    """Snapshot only deliberate UI inspections from the selected completed A1."""
+    if source["task_id"] != "A1" or source["game"] != "valorant" or source["status"] != "completed":
+        return
+    start = datetime.fromisoformat(source["started_at"])
+    finish = datetime.fromisoformat(source["finished_at"])
+    grouped = {}
+    for event in repo.rows(
+        "SELECT event_id, setting_id, ts_utc, client_ts, payload_json FROM study_events "
+        "WHERE study_id = ? AND task_id = 'A1' AND attempt_id = ? AND workspace_id = ? "
+        "AND game = 'valorant' AND actor = 'participant' AND source = 'ui' AND type = 'setting_inspected' "
+        "AND ts_utc >= ? AND seq > (SELECT seq FROM study_events WHERE attempt_id = ? "
+        "AND source = 'lifecycle' AND type = 'attempt_started') ORDER BY seq",
+        (source["study_id"], source["attempt_id"], source["attempt_id"], source["started_at"], source["attempt_id"]),
+    ):
+        method = loads(event["payload_json"]).get("method")
+        setting = store.registry.setting(source["game"], event["setting_id"])
+        if method not in ("label_click", "ask_details") or not setting or setting.controlType == "preset":
+            continue
+        received = datetime.fromisoformat(event["ts_utc"])
+        if received > finish:
+            try:
+                clicked = datetime.fromisoformat(event["client_ts"] or "")
+            except ValueError:
+                clicked = None
+            if clicked is not None and clicked.tzinfo is not None:
+                if not start <= clicked <= finish:
+                    continue
+            elif received > finish + timedelta(seconds=1):
+                continue
+        grouped.setdefault(setting.id, []).append({
+            "eventId": event["event_id"], "observedAt": event["ts_utc"], "clientTs": event["client_ts"],
+        })
+    for setting_id, events in grouped.items():
+        conn.execute(
+            "INSERT INTO evidence(id, kind, game, setting_id, detail, session_id, created_at) VALUES (?,?,?,?,?,?,?)",
+            (new_id("evd"), STUDY_INSPECTION_KIND, source["game"], setting_id,
+             dumps({"sourceAttemptId": source["attempt_id"], "sourceEvents": events, "count": len(events)}),
+             session_id, events[-1]["observedAt"]),
+        )
+
+
+def initialize(services, task, rules, carried, history, at, *, inspection_source=None):
     store = services.store
     settings = services.settings
     reset(store, settings.scenario_dir, settings.backup_dir, task["scenario"], backup=False)
@@ -128,6 +189,9 @@ def initialize(services, task, rules, carried, history, at):
                 )
         sync_active_profile_tx(store, conn)
         copied = copy_events(conn, history, session["sessionId"])
+        record_task_boundary(conn, task, copied)
+        if inspection_source is not None:
+            copy_study_inspections(conn, store, session["sessionId"], *inspection_source)
 
     with closing(store.connect()) as conn:
         for expected_game, values in expected.items():

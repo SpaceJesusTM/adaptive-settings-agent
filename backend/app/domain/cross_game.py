@@ -13,7 +13,10 @@ from typing import Any, Literal, Optional
 
 from ..catalog.loader import CatalogRegistry, coerce_number
 from ..catalog.schema import DIMENSION_LABELS
-from .observations import FACT_SETTING_MAP, detect_fact_discrepancies, setting_observations
+from .observations import (
+    FACT_SETTING_MAP, GAME_NAMES, STUDY_INSPECTION_KIND,
+    detect_fact_discrepancies, setting_observations, study_inspections,
+)
 from .profile import ProfileService
 from .store import Store
 from .values import ValueError_, availability_problem, display_value, normalize_value, values_equal
@@ -504,6 +507,7 @@ def compare_cross_game(
         "broadTransfer": personalized and not specific_topics,
         "opportunities": relevant,
         "observedSourceSettings": [o for o in evidence["sourceSettings"].values() if o["sourceKind"] != "default"],
+        "weakInspections": evidence["weakInspections"],
     }
 
     val_vals = store.flat_values(conn, "valorant")
@@ -700,8 +704,9 @@ def cross_game_evidence(store: Store, profile: ProfileService, conn: sqlite3.Con
                            if f.get("originGame") == source_game and f["source"] != "seed"],
         "confirmedPriorities": [p for p in profile.applicable_preferences(conn, target_game)
                                 if p["scope"] == "durable" and p["source"] != "seed"],
-        "weakInspections": [
-            {"settingId": row["setting_id"], "observedAt": row["created_at"]}
+        "weakInspections": study_inspections(store, conn, source_game) + [
+            {"settingId": row["setting_id"], "observedAt": row["created_at"], "strength": "weak",
+             "sourceKind": "discover_inspection", "sourceLabel": "Checked in Discover"}
             for row in conn.execute(
                 "SELECT setting_id,created_at FROM evidence WHERE game=? AND kind='discover_inspection' "
                 "ORDER BY rowid DESC LIMIT 12", (source_game,)
@@ -717,46 +722,47 @@ class Transfer:
     cs2: str
     dimension: str
     score: float
-    explanation: str
+    caveat: str
     val_to_cs2: Optional[dict[str, str]] = None
     kind: str = "inspect"
 
 
 TRANSFERS = (
     Transfer("mouse_sensitivity", "val.general.sensitivity_aim", "cs2.kbmouse.mouse_sensitivity",
-             "comfort", 3.2, "Match physical hipfire turn distance as a starting point.", kind="sensitivity"),
+             "comfort", 3.2, "a 360° hipfire match assumes identical DPI and can feel different because FOV and ADS differ",
+             kind="sensitivity"),
     Transfer("push_to_talk", "val.controls.key_team_ptt", "cs2.kbmouse.key_mic", "communication", 2.5,
-             "Carry over the key used for team voice. CS2 uses it when Voice/Microphone Mode is Push To Talk.",
+             "CS2 uses the voice key in Push To Talk mode",
              kind="key"),
     Transfer("movement_and_use_keys", "val.controls.key_ping", "cs2.kbmouse.key_player_ping", "communication", 2.4,
-             "Both controls place a player ping. Check the key against other bindings before applying.", kind="key"),
+             "key availability depends on the rest of your layout", kind="key"),
     Transfer("frame_pacing_latency", "val.video.vsync", "cs2.video.vsync", "input_latency", 3.4,
-             "VSync synchronizes frames to the display. Disabling it can reduce waiting at the cost of possible tearing.",
+             "disabling synchronization can reduce waiting but allow tearing",
              {"off": "0", "on": "1"}),
     Transfer("anti_aliasing", "val.video.anti_aliasing", "cs2.video.msaa", "visibility", 3.1,
-             "Match the MSAA sample count as a starting point for balancing edge clarity and rendering cost.",
+             "higher sample counts can smooth edges at a rendering cost",
              {"none": "0", "msaa_2x": "2", "msaa_4x": "4"}),
     Transfer("texture_quality", "val.video.texture_quality", "cs2.video.model_texture_detail", "visual_quality", 3.0,
-             "Model / Texture Detail is the closest control for balancing texture detail and rendering cost. It also changes model detail.",
+             "the CS2 control also affects model detail",
              {"low": "0", "med": "1", "high": "2"}),
     Transfer("material_quality", "val.video.material_quality", "cs2.video.shader_detail", "performance", 2.9,
-             "Shader Detail is a comparable performance trade-off for surface effects. The engines render different materials.",
+             "the engines render surface effects differently",
              {"low": "0", "high": "1"}),
     Transfer("positional_audio", "val.audio.enable_hrtf", "cs2.audio.perspective_correction", "audio_awareness", 2.6,
-             "Check Perspective Correction for directional sound with your headphones. CS2 handles spatial audio differently from VALORANT's HRTF toggle."),
+             "the games process directional sound differently"),
     Transfer("texture_filtering", "val.video.anisotropic_filtering", "cs2.video.texture_filtering", "visual_quality", 2.8,
-             "Anisotropic filtering helps preserve angled texture detail. Compare levels while checking rendering cost.",
+             "sharper angled textures can cost rendering time",
              {"2x": "2", "4x": "3", "8x": "4", "16x": "5"}),
     Transfer("visual_clarity", "val.general.enemy_highlight_color", "cs2.video.boost_player_contrast", "visibility", 2.2,
-             "Boost Player Contrast changes silhouette separation. VALORANT's enemy outline colors have no direct CS2 equivalent."),
+             "player contrast changes silhouette separation without copying outline colors"),
     Transfer("visual_clarity", "val.video.bloom", "cs2.video.boost_player_contrast", "visibility", 1.9,
-             "Check player silhouette readability in CS2. Bloom and Boost Player Contrast serve different rendering functions."),
+             "bloom controls glow while player contrast changes silhouette separation"),
     Transfer("crosshair_traits", "val.crosshair.primary_color", "cs2.crosshair.xhair_color_hex", "visibility", 2.3,
-             "Preview a familiar color on your CS2 crosshair. Contrast varies by map and the color system differs."),
+             "color contrast varies by map and by game"),
     Transfer("volume", "val.audio.overall_volume", "cs2.audio.master_volume", "comfort", 2.4,
-             "Compare overall loudness by ear. Slider percentages across games do not establish equal loudness."),
+             "equal slider percentages can sound different"),
     Transfer("radar", "val.general.minimap_zoom", "cs2.game.radar_map_zoom", "visibility", 2.0,
-             "Compare radar coverage and local detail in each game. Their zoom scales and maps differ."),
+             "the maps and zoom scales differ"),
 )
 
 PERSONAL_TRANSFER_IDS = {sid for r in TRANSFERS if r.kind in ("sensitivity", "key") for sid in (r.val, r.cs2)}
@@ -800,7 +806,7 @@ def cross_game_opportunities(
     store: Store, profile: ProfileService, conn: sqlite3.Connection, evidence: dict[str, Any]
 ) -> list[dict[str, Any]]:
     source, target = evidence["sourceGame"], evidence["targetGame"]
-    source_name = "VALORANT" if source == "valorant" else "CS2"
+    source_name, target_name = GAME_NAMES[source], GAME_NAMES[target]
     targets = evidence["targetSettings"]
     flat = {sid: row["value"] for sid, row in targets.items()}
     locks = set(store.locks(conn, target))
@@ -808,6 +814,7 @@ def cross_game_opportunities(
     hw = store.hardware(conn)
     prefs = evidence["confirmedPriorities"]
     facts = {FACT_SETTING_MAP.get(f["factKey"], {}).get(source): f for f in evidence["confirmedFacts"]}
+    inspections = {i["settingId"]: i for i in evidence["weakInspections"] if i["sourceKind"] == STUDY_INSPECTION_KIND}
     tentative = {p["dimension"] for p in evidence["tentativePatterns"]}
     result = []
     for rule in TRANSFERS:
@@ -824,14 +831,32 @@ def cross_game_opportunities(
                 fact_value = None
             if fact_value is None or not values_equal(obs["value"], fact_value):
                 fact = None
-        if not obs["deliberate"] and not fact:
+        inspection = inspections.get(src_id)
+        if not obs["deliberate"] and not fact and not inspection:
             continue
         setting = store.require_setting(target, tgt_id)
         if availability_problem(store.registry, setting, flat, hw):
             continue
+        source_label = f"{source_name} {obs['label']}"
+        target_label = f"{target_name} {setting.exactLabel}"
+        if inspection and not obs["deliberate"] and not fact:
+            based_on = f"You inspected {source_label} without a lasting change."
+            why = f"Your inspection suggests {target_label} is worth comparing because {rule.caveat}."
+            # Reward up to three clicks while keeping even the strongest inspection below a manual edit.
+            score = 1.30 + 0.20 * (rule.score - 1.9) + 0.10 * (min(inspection["count"], 3) - 1)
+            result.append({
+                "topic": rule.topic, "settingId": tgt_id, "target": tgt, "source": obs,
+                "targetValue": None, "targetDisplay": None, "dimension": rule.dimension,
+                "basedOn": based_on, "why": why,
+                "discoverWhy": f"You inspected {source_label} without a lasting change, so check {target_label} to see how {rule.caveat}.",
+                "tradeoff": setting.riskOrTradeoffs, "uncertainty": "Inspection suggests interest or uncertainty.",
+                "inspectionEvidence": inspection, "score": round(score, 3),
+                "canStage": False, "collisionReason": None, "aligned": False,
+            })
+            continue
         current, original = tgt["value"], obs["value"]
         value, caveats, problem = None, [], None
-        why = rule.explanation
+        why = f"{rule.caveat[0].upper()}{rule.caveat[1:]}."
         if rule.kind == "sensitivity":
             conv = convert_hipfire_sensitivity(source, target, original)
             value = conv.get("convertedValue")
@@ -885,12 +910,29 @@ def cross_game_opportunities(
         if rule.dimension in tentative:
             score += 0.15
         basis = "matches your saved setup fact" if fact else obs["sourceLabel"].lower()
-        based_on = f"{source_name} {obs['label']} is {obs['display']} ({basis})."
+        based_on = f"{source_label} is {obs['display']} ({basis})."
+        candidate = display_value(setting, value) if value is not None else None
+        target_check = f"compare {target_label} ({tgt['display']})"
+        caution = rule.caveat
+        if aligned:
+            target_check = f"{target_label} already matches at {candidate}"
+        elif candidate is not None:
+            target_check = f"compare {target_label}'s {tgt['display']} with {candidate}"
+        if problem:
+            caution = problem.split(". ", 1)[0].rstrip(".")
+        elif not aligned and tgt["deliberate"]:
+            caution = "your existing choice stays in place"
+        elif conflicts_with_priority:
+            caution = "consider your saved priorities before applying"
+        elif tgt_id in locks or tgt_id in protected:
+            caution = "your protection keeps this setting in place"
+        discover_why = f"{based_on[:-1]}, so {target_check} ({caution})."
         result.append({
             "topic": rule.topic, "settingId": tgt_id, "target": tgt,
             "source": {**obs, "confirmedFactId": fact["id"]} if fact else obs,
-            "targetValue": value, "targetDisplay": display_value(setting, value) if value is not None else None,
+            "targetValue": value, "targetDisplay": candidate,
             "dimension": rule.dimension, "why": why, "basedOn": based_on,
+            "discoverWhy": discover_why,
             "tradeoff": " ".join(caveats) or setting.riskOrTradeoffs,
             "uncertainty": "Based on this setup choice. Review the suggested fit in your current game.",
             "score": round(score, 3), "canStage": can_stage, "collisionReason": problem, "aligned": aligned,

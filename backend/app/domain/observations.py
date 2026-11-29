@@ -16,6 +16,7 @@ from .db import loads
 from .values import display_value, values_equal
 
 GAME_NAMES = {"valorant": "VALORANT", "cs2": "CS2"}
+STUDY_INSPECTION_KIND = "study_setting_inspection"
 
 FACT_SETTING_MAP: dict[str, dict[str, str]] = {
     "mouse_sensitivity": {"valorant": "val.general.sensitivity_aim", "cs2": "cs2.kbmouse.mouse_sensitivity"},
@@ -63,6 +64,24 @@ def _values_match_text(a: Any, b: Any) -> bool:
 
 MANUAL_SOURCES = {"manual", "manual_batch"}
 APPLIED_SOURCES = {"ai_applied", "fallback_applied", "rule_applied", "history_applied"}
+
+
+def study_inspections(store, conn: sqlite3.Connection, game: str) -> list[dict[str, Any]]:
+    """Read copied setting-level evidence independently of the committed-value ledger."""
+    inspections = []
+    for row in conn.execute(
+        "SELECT setting_id, created_at, detail FROM evidence WHERE game=? AND kind=? ORDER BY rowid",
+        (game, STUDY_INSPECTION_KIND),
+    ):
+        setting = store.registry.setting(game, row["setting_id"])
+        if setting:
+            inspections.append({
+                **loads(row["detail"]),
+                "settingId": setting.id, "label": setting.exactLabel, "game": game,
+                "observedAt": row["created_at"], "strength": "weak",
+                "sourceKind": STUDY_INSPECTION_KIND, "sourceLabel": "Inspected",
+            })
+    return inspections
 
 
 def setting_observations(store, conn: sqlite3.Connection, game: str,

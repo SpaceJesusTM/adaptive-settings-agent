@@ -319,7 +319,13 @@ class WorkspaceManager:
         workspace = Workspace(study_id, new_id("attempt"), task_id, task["game"], task["condition"])
         services = self.services(workspace, initialize_db=True)
         at = stamp()
-        values, cursor, copied = initialize(services, task, rules, carried, history, at)
+        inspection_source = None
+        if dependency.get("rule") == "cross_game_manual" and dependency["status"] == "resolved":
+            source = self.attempt(dependency["sourceAttemptIds"][0])
+            inspection_source = (self.repo, source)
+        values, cursor, copied = initialize(
+            services, task, rules, carried, history, at, inspection_source=inspection_source,
+        )
         dependency["copiedEvents"] = copied
         if current and current["status"] in OPEN:
             await self.finish(Workspace.from_attempt(current), "abandoned", "experimenter", None)

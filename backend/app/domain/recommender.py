@@ -415,6 +415,7 @@ def build_onboarding_cards(
 
     title_game = "CS2" if game == "cs2" else "VALORANT"
     other_title = "VALORANT" if other_game == "valorant" else "CS2"
+    sensitivity_caveat = "Assumes matching DPI and default CS2 yaw, with different FOV and ADS behavior."
     cards: list[dict[str, Any]] = []
 
     def make_inspect(
@@ -479,18 +480,13 @@ def build_onboarding_cards(
         if fk == "mouse_sensitivity":
             if other_disc and other_obs:
                 conv = convert_hipfire_sensitivity(other_game, game, str(other_obs["value"]), confirmed=other_obs["sourceKind"] == "user_manual")
-                conv_note = (
-                    f" Using your live {other_title} value ({other_obs['display']}), a 360° hipfire match is ~{conv['convertedValue']} ({conv['formula']})."
-                    if conv.get("convertible")
-                    else ""
-                )
+                match = f" against a live-value hipfire match of about {conv['convertedValue']}" if conv.get("convertible") else ""
                 c = make_inspect(
                     cur_sid,
                     check_id,
                     (
-                        f"Your remembered profile lists {other_title} sensitivity as {other_fact['valueText']}, "
-                        f"while live {other_title} currently has {other_obs['display']} ({other_obs['sourceLabel']}).{conv_note} "
-                        f"Inspect {title_game}'s slider manually so you convert from the one you actually use."
+                        f"Since saved {other_title} sensitivity ({other_fact['valueText']}) differs from the live value "
+                        f"({other_obs['display']}), check {title_game}'s {cur_obs['display']}{match}."
                     ),
                     [
                         f"remembered {other_title} note ({other_fact['valueText']})",
@@ -498,23 +494,23 @@ def build_onboarding_cards(
                     ],
                     dim,
                     1.26,
-                    " ".join(conv.get("caveats", [])) or "Key/sensitivity conversions never modify values automatically.",
+                    sensitivity_caveat if match else conv.get("reason"),
                     cross_game=True,
                 )
             elif other_fact:
                 conv = convert_hipfire_sensitivity(other_game, game, other_fact["valueText"], confirmed=True)
                 if conv.get("convertible"):
                     why = (
-                        f"Based on your remembered {other_title} sensitivity ({conv['sourceValue']}), "
-                        f"a 360° hipfire match in {title_game} is around {conv['convertedValue']} ({conv['formula']})."
+                        f"Your saved {other_title} sensitivity ({conv['sourceValue']}) gives an approximate "
+                        f"{title_game} hipfire match of {conv['convertedValue']} at the same DPI."
                     )
-                    caveat = " ".join(conv["caveats"])
+                    caveat = "Assumes default CS2 yaw, with different FOV and ADS behavior."
                 else:
                     why = (
-                        f"You recorded a {other_title} sensitivity note ({other_fact['valueText']}). "
-                        f"Inspect {title_game}'s sensitivity slider directly to dial in your aiming feel."
+                        f"Check {title_game}'s {cur_obs['display']} sensitivity by feel because your saved "
+                        f"{other_title} note ({other_fact['valueText']}) has no usable conversion."
                     )
-                    caveat = "Requires identical mouse DPI and comfort testing in practice range."
+                    caveat = conv.get("reason")
                 c = make_inspect(
                     cur_sid,
                     check_id,
@@ -527,18 +523,18 @@ def build_onboarding_cards(
                 )
             elif other_obs and other_obs["sourceKind"] == "user_manual":
                 conv = convert_hipfire_sensitivity(other_game, game, str(other_obs["value"]), confirmed=True)
-                conv_str = f" (approx. {conv['convertedValue']} in {title_game}, {conv['formula']})" if conv.get("convertible") else ""
+                match = f" against a hipfire match of about {conv['convertedValue']} at the same DPI" if conv.get("convertible") else ""
                 c = make_inspect(
                     cur_sid,
                     check_id,
                     (
-                        f"Your live {other_title} sensitivity is {other_obs['display']} ({other_obs['sourceLabel']}){conv_str}. "
-                        f"Inspect {title_game}'s current {cur_obs['display']} slider manually if you want a matching turn distance."
+                        f"You set {other_title} sensitivity to {other_obs['display']}, so check "
+                        f"{title_game}'s {cur_obs['display']}{match}."
                     ),
                     [f"observed {other_title} edit ({other_obs['display']} — {other_obs['sourceLabel']})"],
                     dim,
                     1.21,
-                    " ".join(conv.get("caveats", [])) or "Assumes identical mouse DPI.",
+                    "Assumes default CS2 yaw, with different FOV and ADS behavior." if match else conv.get("reason"),
                     cross_game=True,
                 )
             elif same_disc:
@@ -546,21 +542,20 @@ def build_onboarding_cards(
                     cur_sid,
                     check_id,
                     (
-                        f"Your remembered {title_game} sensitivity ({same_fact['valueText']}) differs from "
-                        f"live {title_game} ({cur_obs['display']} — {cur_obs['sourceLabel']}). Confirm which value you want to keep."
+                        f"Confirm which sensitivity you want to keep because your saved {title_game} "
+                        f"value ({same_fact['valueText']}) differs from the live value ({cur_obs['display']})."
                     ),
                     [f"remembered {title_game} note ({same_fact['valueText']})", f"live {title_game} ({cur_obs['display']})"],
                     dim,
                     1.22,
-                    "Sensitivity sliders stay under manual user control.",
                 )
             elif cur_obs["deliberate"]:
                 c = make_inspect(
                     cur_sid,
                     check_id,
                     (
-                        f"You set {title_game}'s Mouse Sensitivity to {cur_obs['display']} ({cur_obs['sourceLabel']}). "
-                        f"Mark this checked once you're happy with your turn feel."
+                        f"You set {title_game}'s Mouse Sensitivity to {cur_obs['display']}, so check how far "
+                        f"you need to move the mouse to turn at your current DPI."
                     ),
                     [f"your recent edit in {title_game} ({cur_obs['display']})"],
                     dim,
@@ -570,18 +565,18 @@ def build_onboarding_cards(
                 if has_priority_recs:
                     continue
                 conv = convert_hipfire_sensitivity(other_game, game, str(other_obs["value"]), confirmed=False)
-                ref = f" A 360° hipfire match would be ~{conv['convertedValue']} ({conv['formula']}), though that preset was not confirmed as your preference." if conv.get("convertible") else ""
+                ref = f" and a hipfire match of about {conv['convertedValue']}" if conv.get("convertible") else ""
                 c = make_inspect(
                     cur_sid,
                     check_id,
                     (
-                        f"The loaded scenario sets {other_title} sensitivity to {other_obs['display']} (scenario preset, not yet confirmed as your personal preference).{ref} "
-                        f"Check whether {title_game}'s {cur_obs['display']} suits your mouse DPI."
+                        f"Use the {other_title} scenario preset ({other_obs['display']}{ref}) as a reference "
+                        f"when checking whether {title_game}'s {cur_obs['display']} suits your mouse DPI."
                     ),
                     [f"observed scenario preset in {other_title} ({other_obs['display']})"],
                     dim,
                     1.15,
-                    "Scenario values are unconfirmed starting points; adjust sensitivity manually.",
+                    sensitivity_caveat if ref else conv.get("reason"),
                     cross_game=True,
                 )
             else:
@@ -591,8 +586,8 @@ def build_onboarding_cards(
                     cur_sid,
                     check_id,
                     (
-                        f"{title_game} Mouse Sensitivity is currently {cur_obs['display']} ({cur_obs['sourceLabel']}). "
-                        f"Confirm it fits your mouse DPI and wrist/arm space — no personal preference is assumed yet."
+                        f"Check whether {title_game}'s current Mouse Sensitivity of {cur_obs['display']} "
+                        f"suits your DPI and the space you have to move the mouse."
                     ),
                     [f"observed {title_game} setting ({cur_obs['display']} — {cur_obs['sourceLabel']})"],
                     dim,
@@ -608,8 +603,8 @@ def build_onboarding_cards(
                     cur_sid,
                     check_id,
                     (
-                        f"Your remembered {other_title} Push-to-Talk key is {other_fact['valueText']}, while live {other_title} "
-                        f"uses {other_obs['display']} ({other_obs['sourceLabel']}). Inspect {title_game}'s {cur_obs['display']} keybind manually."
+                        f"Check {title_game}'s {cur_obs['display']} voice key because your saved {other_title} "
+                        f"key ({other_fact['valueText']}) differs from the live binding ({other_obs['display']})."
                     ),
                     [f"remembered {other_title} PTT ({other_fact['valueText']})", f"live {other_title} ({other_obs['display']})"],
                     dim,
@@ -622,8 +617,8 @@ def build_onboarding_cards(
                     cur_sid,
                     check_id,
                     (
-                        f"You asked to remember {other_fact['valueText']} for Push-to-Talk in {other_title}. "
-                        f"Inspect {title_game}'s voice key (currently {cur_obs['display']}) and rebind manually if you want the same muscle memory."
+                        f"Compare your saved {other_title} Push-to-Talk key ({other_fact['valueText']}) with "
+                        f"{title_game}'s {cur_obs['display']} before rebinding for comfort."
                     ),
                     [f"your remembered {other_title} push-to-talk key ({other_fact['valueText']})"],
                     dim,
@@ -636,8 +631,8 @@ def build_onboarding_cards(
                     cur_sid,
                     check_id,
                     (
-                        f"Your live {other_title} voice key is set to {other_obs['display']} ({other_obs['sourceLabel']}). "
-                        f"Check whether {title_game}'s {cur_obs['display']} feels natural without overriding muscle memory."
+                        f"You bound voice to {other_obs['display']} in {other_title}, so check whether "
+                        f"{title_game}'s {cur_obs['display']} is as comfortable to reach."
                     ),
                     [f"observed {other_title} edit ({other_obs['display']} — {other_obs['sourceLabel']})"],
                     dim,
@@ -650,8 +645,8 @@ def build_onboarding_cards(
                     cur_sid,
                     check_id,
                     (
-                        f"The loaded scenario binds {other_title} voice to {other_obs['display']} (scenario preset, not confirmed as your preference). "
-                        f"Check {title_game}'s {cur_obs['display']} keybind directly."
+                        f"Use the {other_title} Push-to-Talk preset ({other_obs['display']}) as a reference "
+                        f"when checking whether {title_game}'s {cur_obs['display']} is comfortable."
                     ),
                     [f"observed scenario preset in {other_title} ({other_obs['display']})"],
                     dim,
@@ -664,8 +659,8 @@ def build_onboarding_cards(
                     cur_sid,
                     check_id,
                     (
-                        f"{title_game} Push-to-Talk is currently bound to {cur_obs['display']} ({cur_obs['sourceLabel']}). "
-                        f"Confirm this key feels comfortable before queueing; no saved voice preference is assumed."
+                        f"Check whether you can comfortably reach {title_game}'s current Push-to-Talk key "
+                        f"({cur_obs['display']}) during play."
                     ),
                     [f"observed {title_game} setting ({cur_obs['display']} — {cur_obs['sourceLabel']})"],
                     dim,
@@ -681,26 +676,26 @@ def build_onboarding_cards(
                 continue
             if other_disc and other_obs:
                 why = (
-                    f"Your remembered {other_title} ping key is {other_fact['valueText']}, while live {other_title} is bound to {other_obs['display']}. "
-                    f"Check whether {title_game}'s {cur_obs['display']} ping key matches your habit."
+                    f"Check {title_game}'s {cur_obs['display']} ping key because your saved {other_title} "
+                    f"key ({other_fact['valueText']}) differs from the live binding ({other_obs['display']})."
                 )
                 based = [f"remembered {other_title} ping ({other_fact['valueText']})", f"live {other_title} ({other_obs['display']})"]
             elif other_fact:
                 why = (
-                    f"You remembered {other_fact['valueText']} for callout pings in {other_title}. "
-                    f"Check whether {title_game}'s ping key ({cur_obs['display']}) matches what feels natural."
+                    f"Compare your saved {other_title} ping key ({other_fact['valueText']}) with "
+                    f"{title_game}'s {cur_obs['display']} to see which is easier to reach."
                 )
                 based = [f"your remembered {other_title} ping key ({other_fact['valueText']})"]
             elif other_obs and other_obs["sourceKind"] == "user_manual":
                 why = (
-                    f"Your live {other_title} ping key is set to {other_obs['display']} ({other_obs['sourceLabel']}). "
-                    f"Inspect {title_game}'s {cur_obs['display']} keybind manually if you use quick callouts."
+                    f"You bound ping to {other_obs['display']} in {other_title}, so check whether "
+                    f"{title_game}'s {cur_obs['display']} is as easy to reach for quick callouts."
                 )
                 based = [f"observed {other_title} edit ({other_obs['display']})"]
             else:
                 why = (
-                    f"The loaded scenario sets {other_title} ping to {other_obs['display']} (scenario preset). "
-                    f"Check {title_game}'s {cur_obs['display']} ping key if you rely on map pings."
+                    f"Use the {other_title} ping preset ({other_obs['display']}) as a reference "
+                    f"when checking whether {title_game}'s {cur_obs['display']} is easy to reach."
                 )
                 based = [f"observed scenario preset in {other_title} ({other_obs['display']})"]
             c = make_inspect(
@@ -747,7 +742,7 @@ class RelevantNowService:
             seen.add(item["settingId"])
             target = item["target"]
             setting = self.store.require_setting(game, item["settingId"])
-            cards.append({
+            card = {
                 "kind": "change" if item["canStage"] else "inspect",
                 "triggerGroup": "cross_game", "triggerLabel": "From your other game",
                 "settingId": setting.id, "label": setting.exactLabel, "path": setting.canonicalPath,
@@ -757,12 +752,17 @@ class RelevantNowService:
                 "score": item["score"], "dimension": item["dimension"],
                 "dimensionLabel": DIMENSION_LABELS[item["dimension"]],
                 "whatItDoes": setting.description, "whatItDoesSource": setting.descriptionSource,
-                "why": item["why"], "whyOrigin": "cross_game_mapping", "whyBasis": "editorial",
+                "why": item["discoverWhy"], "whyOrigin": "cross_game_mapping", "whyBasis": "editorial",
                 "basedOn": [item["basedOn"]], "crossGame": True, "tradeoff": item["tradeoff"],
                 "sourceURL": setting.sourceURL, "verificationStatus": setting.verificationStatus, "order": setting.order,
                 "transferEvidence": item["source"], "uncertainty": item["uncertainty"],
                 "canStage": item["canStage"], "collisionReason": item["collisionReason"],
-            })
+            }
+            if inspection := item.get("inspectionEvidence"):
+                card["inspectionEvidence"] = inspection
+            elif item["topic"] == "mouse_sensitivity" and "FOV and ADS differ" in card["why"]:
+                card["tradeoff"] = "Assumes CS2's default yaw (0.022) and raw input without pointer acceleration."
+            cards.append(card)
         return cards
 
     def _card_state(
