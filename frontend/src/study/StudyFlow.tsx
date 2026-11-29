@@ -1,14 +1,19 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { ApiError } from "../api/client";
 import { broadcastSync, subscribeSync } from "../lib/sync";
 import { gameName } from "../lib/format";
 import { useAppStore } from "../store/useAppStore";
-import { studyApi, type Attempt, type ProtocolTask, type Study, type FinishReason } from "./api";
+import { studyApi, type Attempt, type ProtocolTask, type Study, type FinishReason, type TaskStatus } from "./api";
 import { flushStudyEvents, setStudyEventsEnabled } from "./events";
 import { rememberedStudy, studyLink } from "./location";
 import { statusLabel, StudyControls } from "./StudyControls";
 
 function statusError(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+function isTerminalTask(status?: TaskStatus) {
+  return status === "completed" || status === "timed_out" || status === "abandoned" || status === "unavailable";
 }
 
 export function StudyLanding({ studyId }: { studyId?: string }) {
@@ -41,17 +46,16 @@ export function StudyLanding({ studyId }: { studyId?: string }) {
       const attempt = await studyApi.prepare(study.studyId, taskId);
       window.location.assign(studyLink(study.studyId, { attempt: attempt.attemptId }));
     } catch (err) {
-      setError(statusError(err));
+      setError(err instanceof ApiError && err.code === "dependency_missing"
+        ? "This task needs experimenter help before it can start."
+        : statusError(err));
       setBusy(undefined);
     }
   };
 
   const progressByTask = new Map(study?.tasks.map((task) => [task.taskId, task]));
-  const nextTask = tasks.find((task) => {
-    const status = progressByTask.get(task.taskId)?.status;
-    return status !== "completed" && status !== "timed_out";
-  });
-  const complete = study?.tasks.filter((task) => task.status === "completed" || task.status === "timed_out").length ?? 0;
+  const nextTask = tasks.find((task) => !isTerminalTask(progressByTask.get(task.taskId)?.status));
+  const complete = study?.tasks.filter((task) => isTerminalTask(task.status)).length ?? 0;
 
   return (
     <div className="study-page">
@@ -102,7 +106,16 @@ export function StudyLanding({ studyId }: { studyId?: string }) {
           </form>
         )}
         {error ? <p role="alert">{error}</p> : null}
-        {experimenter ? <><StudyControls studyId={studyId} /><p><a href="?mode=developer">Open developer simulator</a></p></> : null}
+        {experimenter ? <>
+          <StudyControls studyId={studyId} onUpdate={() => {
+            if (!studyId) return;
+            void studyApi.get(studyId).then((selected) => {
+              setStudy(selected);
+              setError("");
+            }).catch((err) => setError(statusError(err)));
+          }} />
+          <p><a href="?mode=developer">Open developer simulator</a></p>
+        </> : null}
       </main>
     </div>
   );

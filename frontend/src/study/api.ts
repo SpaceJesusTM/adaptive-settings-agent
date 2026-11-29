@@ -3,7 +3,7 @@ import type { GameId } from "../api/types";
 import { TAB_SENDER_ID } from "../lib/sync";
 
 export type AttemptStatus = "prepared" | "in_progress" | "completed" | "timed_out" | "abandoned";
-export type TaskStatus = AttemptStatus | "not_started";
+export type TaskStatus = AttemptStatus | "not_started" | "unavailable";
 export type FinishReason = "declared" | "cap" | "abandoned" | "experimenter_stop";
 export type NoteKind = "note" | "hint" | "intervention" | "interruption" | "prompted_discovery";
 
@@ -58,6 +58,15 @@ export const studyApi = {
   get: (study: string, experimenter = false) => request<Study>("GET", studyPath(study), undefined, experimenter ? exp : { actor: "participant" }),
   prepare: (study: string, task: string, options: { reason?: string; sourceAttemptOverride?: string | boolean } = {}, experimenter = false) =>
     request<Attempt>("POST", `${studyPath(study)}/tasks/${id(task)}/attempts`, options, experimenter ? exp : { actor: "participant" }),
+  unavailable: (study: string, task: string, reason: string) => request<{
+    studyId: string;
+    taskId: string;
+    status: "unavailable";
+    unavailabilityId: string;
+    recordedAt: string;
+    reason: string;
+    priorAttemptId: string | null;
+  }>("POST", `${studyPath(study)}/tasks/${id(task)}/unavailable`, { reason }, exp),
   attempt: (attempt: string) => request<Attempt>("GET", attemptPath(attempt), undefined, { actor: "participant" }),
   start: (attempt: string) => request<Attempt>("POST", `${attemptPath(attempt)}/start`, { clientWindowId: TAB_SENDER_ID }, { actor: "participant" }),
   finish: (attempt: string, reason: FinishReason, experimenter = false) => request<Attempt>(

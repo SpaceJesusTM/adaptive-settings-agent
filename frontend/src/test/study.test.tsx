@@ -117,6 +117,42 @@ describe("study orchestration", () => {
     expect(screen.getAllByRole("listitem").map((row) => within(row).getByRole("heading").textContent)).toEqual(["Personal setup", "Volume recovery"]);
     expect(screen.queryByText(/baseline|adaptive|rubric/i)).toBeNull();
   });
+  it("records unavailable recovery as an experimenter action and opens the next task", async () => {
+    useAppStore.setState({ experimenterMode: true });
+    const recovery = { ...task, taskId: "A4", order: 4, name: "Volume recovery", kind: "recovery" };
+    const next = { ...task, taskId: "B1", order: 5, name: "CS2 setup", game: "cs2" };
+    let unavailable = false;
+    const fetch = vi.fn(async (path: string, options: RequestInit) => {
+      if (path.endsWith("/unavailable")) {
+        expect(new Headers(options.headers).get("X-GamePlan-Actor")).toBe("experimenter");
+        expect(JSON.parse(String(options.body))).toEqual({ reason: "No volume change" });
+        unavailable = true;
+        return Response.json({ studyId: base.studyId, taskId: recovery.taskId, status: "unavailable" });
+      }
+      if (path.endsWith("/protocol")) return Response.json({ version: "v1", tasks: [recovery, next] });
+      if (path.endsWith("/studies")) return Response.json([{ studyId: base.studyId, participantId: "P01" }]);
+      return Response.json({
+        studyId: base.studyId, participantId: "P01", freeWorkspaceId: `free:${base.studyId}`,
+        tasks: [
+          { taskId: recovery.taskId, status: unavailable ? "unavailable" : "not_started", attempts: [] },
+          { taskId: next.taskId, status: "not_started", attempts: [] },
+        ],
+      });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<StudyLanding studyId={base.studyId} />);
+    const admin = within(await screen.findByRole("region", { name: "Participant study" }));
+    const mark = await admin.findByRole("button", { name: "Mark task unavailable" });
+    expect(mark).toBeDisabled();
+    fireEvent.change(admin.getByLabelText("Setup or retry reason"), { target: { value: "No volume change" } });
+    fireEvent.click(mark);
+    expect(await admin.findByText("Task marked unavailable.")).toBeVisible();
+    const nextRow = screen.getAllByRole("listitem").find((row) => row.textContent?.includes("CS2 setup"));
+    expect(nextRow).toBeDefined();
+    expect(within(nextRow!).getByRole("button", { name: "Prepare" })).toBeVisible();
+    expect(screen.queryByText("No volume change")).toBeNull();
+  });
+
 });
 
 it("keeps baseline History inaccessible in both layouts and reveals it for experimenters only", () => {

@@ -11,6 +11,7 @@ export const statusLabel = {
   completed: "Complete",
   timed_out: "Time is up",
   abandoned: "Ended",
+  unavailable: "Unavailable",
 };
 
 function download(name: string, content: string, type: string) {
@@ -36,6 +37,7 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
   const [selectedAttempt, setSelectedAttempt] = useState(attemptId ?? "");
   const [reason, setReason] = useState("");
   const [override, setOverride] = useState("");
+  const [useDefaultSetup, setUseDefaultSetup] = useState(false);
   const [detail, setDetail] = useState<{ id: string; data: unknown } | null>(null);
   const [note, setNote] = useState("");
   const [kind, setKind] = useState<NoteKind>("note");
@@ -77,6 +79,14 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
   const task = study?.tasks.find((item) => item.taskId === taskId);
   const attempt = task?.attempts?.find((item) => item.attemptId === (selectedAttempt || task.currentAttemptId));
   const active = attempt?.status === "prepared" || attempt?.status === "in_progress";
+  const hasPrerequisite = tasks.some((entry) => entry.taskId === taskId && entry.order > 1);
+  const canMarkUnavailable = hasPrerequisite && (task?.status === "not_started" || task?.status === "abandoned");
+  const retry = Boolean(task?.attempts?.length) || task?.status === "unavailable";
+  const clearSetup = () => {
+    setReason("");
+    setOverride("");
+    setUseDefaultSetup(false);
+  };
   const association = { taskId: taskId || undefined, attemptId: attempt?.attemptId };
   const finish = (finishReason: FinishReason) => {
     if (!study || !attempt) return;
@@ -104,6 +114,7 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
             rememberedStudy(created.participantId, created.studyId);
             setStudies(await studyApi.list());
             setSelectedAttempt("");
+            clearSetup();
             setParticipant("");
           });
         }}>
@@ -115,6 +126,7 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
             const selected = event.target.value;
             setDetail(null);
             setSelectedAttempt("");
+            clearSetup();
             void run(async () => {
               const selectedStudy = selected ? await studyApi.get(selected, true) : null;
               setStudy(selectedStudy);
@@ -131,8 +143,9 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
         <>
           <fieldset disabled={busy}>
             <legend>Task attempts</legend>
-            <label>Task <select value={taskId} onChange={(event) => {
+            <label>Task <select aria-label="Task" value={taskId} onChange={(event) => {
               setTaskId(event.target.value);
+              clearSetup();
               setSelectedAttempt("");
               setDetail(null);
             }}>
@@ -160,19 +173,28 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
                   void run(async () => {
                     const prepared = await studyApi.prepare(study.studyId, taskId, {
                       reason: reason.trim() || undefined,
-                      sourceAttemptOverride: override.trim() || undefined,
+                      sourceAttemptOverride: useDefaultSetup ? true : override.trim() || undefined,
                     }, true);
                     setStudy(await studyApi.get(study.studyId, true));
                     setSelectedAttempt(prepared.attemptId);
-                    setReason("");
-                    setOverride("");
+                    clearSetup();
                     setDetail(null);
                     onUpdate?.();
                   });
                 }}>
-                  <label>Setup or retry reason <input value={reason} onChange={(event) => setReason(event.target.value)} required={Boolean(task.attempts?.length || override.trim())} /></label>
-                  <label>Source attempt override <input value={override} placeholder="Attempt ID or default" onChange={(event) => setOverride(event.target.value)} /></label>
-                  <button className="btn" disabled={task.status === "prepared" || task.status === "in_progress"}>{task.attempts?.length ? "Prepare retry" : "Prepare task"}</button>
+                  <label>Setup or retry reason <input value={reason} onChange={(event) => setReason(event.target.value)} required={retry || useDefaultSetup || Boolean(override.trim())} /></label>
+                  {hasPrerequisite ? <>
+                    <label>Source attempt override <input value={override} disabled={useDefaultSetup} placeholder="Completed attempt ID" onChange={(event) => setOverride(event.target.value)} /></label>
+                    <label><input type="checkbox" checked={useDefaultSetup} onChange={(event) => setUseDefaultSetup(event.target.checked)} /> Use documented default setup</label>
+                  </> : null}
+                  <button className="btn" disabled={task.status === "prepared" || task.status === "in_progress"}>{retry ? "Prepare retry" : "Prepare task"}</button>
+                  {canMarkUnavailable ? <button type="button" className="btn" disabled={!reason.trim()} onClick={() => void run(async () => {
+                    await studyApi.unavailable(study.studyId, taskId, reason.trim());
+                    clearSetup();
+                    setStudy(await studyApi.get(study.studyId, true));
+                    setSaved("Task marked unavailable.");
+                    onUpdate?.();
+                  })}>Mark task unavailable</button> : null}
                 </form>
                 {detail && detail.id === attempt?.attemptId ? <pre className="study-detail">{JSON.stringify(detail.data, null, 2)}</pre> : null}
               </>

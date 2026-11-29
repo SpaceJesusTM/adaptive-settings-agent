@@ -608,6 +608,44 @@ test("structured study prepares, resumes and finishes an isolated attempt with U
   const studyFree = await request.get("/api/games/valorant/state", { headers: { "X-GamePlan-Workspace": `free:${studyId}` } });
   expect((await studyFree.json()).values["val.video.bloom"].value).toBe(initial);
   expect(errors).toEqual([]);
+
+  // Create completed predecessors without a volume edit, so the recovery probe is genuinely unavailable.
+  for (const taskId of ["A2", "A3"]) {
+    const prepared = await request.post(`/api/study/studies/${studyId}/tasks/${taskId}/attempts`, { headers: experimenter });
+    expect(prepared.ok()).toBe(true);
+    const { attemptId: id } = await prepared.json();
+    const started = await request.post(`/api/study/attempts/${id}/start`, { data: { clientWindowId: "e2e-fixture" } });
+    expect(started.ok()).toBe(true);
+    const finished = await request.post(`/api/study/attempts/${id}/finish`, {
+      data: { reason: "declared", clientWindowId: "e2e-fixture" },
+    });
+    expect(finished.ok()).toBe(true);
+  }
+  await page.getByRole("link", { name: "Back to study tasks" }).click();
+  await page.getByRole("button", { name: "Prepare", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText("This task needs experimenter help before it can start.");
+  await page.getByRole("button", { name: "Experimenter", exact: true }).click();
+  await admin.getByLabel("Task", { exact: true }).selectOption("A4");
+  await admin.getByLabel("Setup or retry reason").fill("A3 finished without a volume change");
+  await admin.getByRole("button", { name: "Mark task unavailable" }).click();
+  await expect(admin.getByText("Task marked unavailable.")).toBeVisible();
+  const participantStudy = await (await request.get(`/api/study/studies/${studyId}`)).json();
+  const recovery = participantStudy.tasks.find((task: { taskId: string }) => task.taskId === "A4");
+  expect(recovery).toMatchObject({ status: "unavailable", attempts: [] });
+  expect(JSON.stringify(recovery)).not.toContain("A3 finished without a volume change");
+  const next = page.getByRole("listitem").filter({ hasText: /Personal setupCS2/ });
+  await expect(next.getByRole("button", { name: "Prepare", exact: true })).toBeVisible();
+
+  await admin.getByLabel("Use documented default setup").check();
+  await expect(admin.getByLabel("Source attempt override")).toBeDisabled();
+  await admin.getByLabel("Setup or retry reason").fill("Use the documented default for an unscored rehearsal");
+  const overrideResponse = page.waitForResponse((response) =>
+    response.url().includes("/tasks/A4/attempts") && response.request().method() === "POST");
+  await admin.getByRole("button", { name: "Prepare retry" }).click();
+  const overridden = await overrideResponse;
+  expect(overridden.request().postDataJSON().sourceAttemptOverride).toBe(true);
+  expect(overridden.ok()).toBe(true);
+  expect(await overridden.json()).toMatchObject({ status: "prepared", dependency: { status: "overridden", sourceAttemptIds: [] } });
 });
 
 test("docked workspace drag preserves settings, scrolls inside the workspace and restores height", async ({ page }) => {
@@ -660,6 +698,9 @@ test("detached study workspace uses the attempt header and locks when the main w
   await page.getByRole("button", { name: /Pop out/ }).click();
   const popup = await popupPromise;
   await expect(popup.locator(".standalone-shell")).toBeVisible();
+  await expect(popup.getByRole("group", { name: "Study condition" })).toHaveCount(0);
+  await expect(popup.getByLabel("Scenario", { exact: true })).toHaveCount(0);
+  await expect(popup.locator(".starters .starter").first()).toBeVisible();
   expect(new URL(popup.url()).searchParams.get("attempt")).toBe(attempt.attemptId);
   await expect(page.locator(".assistant")).toHaveCount(0);
   const historyResponse = popup.waitForResponse((response) => response.url().includes("/api/games/cs2/history"));
