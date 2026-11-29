@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import subprocess
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -12,6 +13,7 @@ from ..domain.db import dumps, loads, new_id, write_tx
 from ..domain.errors import Conflict, DomainError, Invalid, NotFound
 from ..domain.scenarios import load_scenario
 from ..domain.store import DEFAULT_HARDWARE
+from ..domain.values import values_equal
 from ..services import Services, build_services
 from . import repository
 from .fixtures import (MANUAL_SOURCES, RECOVERY_SOURCES, capture_final, changes_between, initialize,
@@ -23,6 +25,10 @@ WORKSPACE_HEADER = "X-GamePlan-Workspace"
 ACTOR_HEADER = "X-GamePlan-Actor"
 WINDOW_HEADER = "X-GamePlan-Client-Window"
 OPEN = {"prepared", "in_progress"}
+# A timed-out attempt's committed final state is a valid source (labelled `sourceStatus`); an abandoned one only by override.
+SOURCE_STATUSES = ("completed", "timed_out")
+OVERRIDE_STATUSES = SOURCE_STATUSES + ("abandoned",)
+EXPIRY_TICK_S = 1.0
 PUBLIC_TASK_FIELDS = ("taskId", "order", "name", "instruction", "game", "capSeconds", "kind")
 
 
@@ -67,6 +73,8 @@ class WorkspaceManager:
         self._cache: dict[str, Services] = {}
         self._cache_lock = RLock()
         self._locks: dict[str, asyncio.Lock] = {}
+        self._timers: dict[str, asyncio.TimerHandle] = {}
+        self.rearm_expiry()
 
     def lock(self, workspace):
         return self._locks.setdefault(workspace.study_id, asyncio.Lock())
@@ -104,9 +112,60 @@ class WorkspaceManager:
             settings = replace(default.settings, db_path=db_path, backup_dir=db_path.parent / "backups")
             services = build_services(settings, registry=default.registry, model_factory=default.runner.model_factory,
                                       seed=workspace.attempt_id is None)
+            if workspace.attempt_id:
+                self._guard_late_proposals(workspace, services)
             if not initialize_db:
                 self._cache[workspace.id] = services
             return services
+
+    def _guard_late_proposals(self, workspace, services):
+        """Refuse AI proposal persistence once the attempt is past its deadline or no longer in progress."""
+        stage = services.proposals.auto_stage_for_run
+
+        def guarded(conn, game, *, run_id, **kwargs):
+            attempt = self.attempt(workspace.id)
+            if attempt["status"] == "in_progress" and stamp() < attempt["deadline_at"]:
+                return stage(conn, game, run_id=run_id, **kwargs)
+            with self.repo.connect(write=True) as study_conn:
+                record_event(study_conn, workspace, event_type="ai_proposal_blocked_after_deadline", actor="system",
+                             source="lifecycle", correlation_id=run_id, payload={"runId": run_id, "status": attempt["status"]})
+            return {"proposalId": None, "stagedCount": 0, "alreadyPendingCount": 0, "idempotentReplay": False}
+
+        services.proposals.auto_stage_for_run = guarded
+
+    def rearm_expiry(self):
+        """Finalize in-progress attempts at their deadline even when no request arrives (also after a restart)."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        for attempt in self.repo.rows("SELECT attempt_id, deadline_at FROM attempts WHERE status = 'in_progress'"):
+            self._arm(attempt["attempt_id"], attempt["deadline_at"])
+
+    def _arm(self, attempt_id, deadline_at):
+        loop = asyncio.get_running_loop()
+        remaining = (datetime.fromisoformat(deadline_at) - repository.clock()).total_seconds()
+        # Re-evaluated every tick against the wall-clock deadline, so a suspended process or a clock change cannot defer expiry.
+        delay = min(max(remaining, 0.0) + 0.05, EXPIRY_TICK_S)
+        previous = self._timers.pop(attempt_id, None)
+        if previous:
+            previous.cancel()
+        self._timers[attempt_id] = loop.call_later(
+            delay, lambda: asyncio.ensure_future(self._expire_at_deadline(attempt_id)))
+
+    async def _expire_at_deadline(self, attempt_id):
+        self._timers.pop(attempt_id, None)
+        try:
+            attempt = self.attempt(attempt_id)
+            if attempt["status"] != "in_progress":
+                return
+            workspace = Workspace.from_attempt(attempt)
+            async with self.lock(workspace):
+                attempt = await self.expire(workspace)
+        except DomainError:
+            return
+        if attempt["status"] == "in_progress":
+            self._arm(attempt_id, attempt["deadline_at"])
 
     def task(self, task_id):
         if task_id not in self.tasks:
@@ -126,8 +185,11 @@ class WorkspaceManager:
         except (OSError, subprocess.SubprocessError):
             commit = "unknown"
         scenarios = {task["scenario"] for task in self.tasks.values()}
+        study_dir = settings.project_root / "data" / "study"
+        hashes = {name: hashlib.sha256((study_dir / name).read_bytes()).hexdigest()
+                  for name in ("protocol_v1.json", "rubric_v1.json")}
         return {"protocolVersion": self.protocol["version"], "rubricVersion": self.rubric["version"],
-                "gitCommit": commit, "modelTag": settings.ollama_model or None,
+                "gitCommit": commit, "definitionHashes": hashes, "modelTag": settings.ollama_model or None,
                 "AGENT_REASONING_MODE": settings.agent_reasoning_mode,
                 "AGENT_DISCOVERY_POLICY": settings.agent_discovery_policy,
                 "storeChatHistory": settings.store_chat_history,
@@ -196,11 +258,15 @@ class WorkspaceManager:
             return dependency, {}, []
         prereq = rule["taskId"]
         dependency.update(rule=rule["rule"], requiredTaskId=prereq)
-        where = "SELECT * FROM attempts WHERE study_id = ? AND task_id = ? AND status = 'completed'"
+        where = "SELECT * FROM attempts WHERE study_id = ? AND task_id = ? AND status IN (%s)"
         if override and override != "default":
-            source = self.repo.row(where + " AND attempt_id = ?", (study_id, prereq, override))
+            statuses = OVERRIDE_STATUSES
+            source = self.repo.row((where % ",".join("?" * len(statuses))) + " AND attempt_id = ?",
+                                   (study_id, prereq, *statuses, override))
         else:
-            source = self.repo.row(where + " ORDER BY rowid DESC LIMIT 1", (study_id, prereq))
+            statuses = SOURCE_STATUSES
+            source = self.repo.row((where % ",".join("?" * len(statuses))) + " ORDER BY rowid DESC LIMIT 1",
+                                   (study_id, prereq, *statuses))
         source_id = source["attempt_id"] if source else None
         snapshots = self.repo.snapshots(source_id) if source else {}
         final = snapshots.get("final")
@@ -218,15 +284,18 @@ class WorkspaceManager:
         elif rule["rule"] == "volume_history":
             sid = rules["recoverySettingId"]
             events = [e for e in events if e["setting_id"] == sid and e["source"] in RECOVERY_SOURCES]
-            reason = None if events else "volume_change_unavailable"
-            if events:
+            # A net-zero change (final == initial) leaves nothing to recover, so it is never a free success.
+            unchanged = values_equal(initial["values"][sid], final["values"][sid])
+            reason = None if events and not unchanged else "volume_change_unavailable"
+            if not reason:
                 dependency["recoveryTarget"] = initial["values"][sid]
         else:
             reason = None
         if reason:
             raise Conflict("The prerequisite evidence is unavailable.", code="dependency_missing",
                            details={"status": "dependency_missing", "reason": reason})
-        dependency.update(status="resolved", sourceAttemptIds=[source_id], sourceSnapshotIds=[final["snapshotId"]])
+        dependency.update(status="resolved", sourceAttemptIds=[source_id], sourceSnapshotIds=[final["snapshotId"]],
+                          sourceStatus=source["status"])
         if override:
             dependency["override"] = "experimenter_selected_attempt"
         if rule["rule"] == "cross_game_manual":
@@ -375,6 +444,7 @@ class WorkspaceManager:
                          (started, deadline, workspace.id))
             record_event(conn, workspace, event_type="attempt_started", actor=actor, source="lifecycle", ts=started,
                          client_window_id=client_window_id, payload={"deadlineAt": deadline})
+        self._arm(workspace.id, deadline)
         return self.attempt(workspace.id)
 
     async def finish(self, workspace, reason, actor, client_window_id):
@@ -400,12 +470,17 @@ class WorkspaceManager:
             changes = changes_between(conn, initial["changeRowId"], cursor)
             runs = conn.execute("SELECT id FROM agent_runs WHERE status = 'running' ORDER BY rowid").fetchall()
         actors = self.change_actors(workspace.id)
+        interventions = self.repo.row("SELECT COUNT(*) FROM study_events WHERE attempt_id = ? AND type = 'intervention' "
+                                      "AND source = 'note'", (workspace.id,))[0]
         score = score_attempt(
             self.task(workspace.task_id), self.rubric["tasks"][workspace.task_id], initial["values"], values,
             [{**event, "actor": actors.get(event["id"])} for event in changes if event["game"] == workspace.game],
-            services.registry, loads(attempt["dependency_json"]),
+            services.registry, loads(attempt["dependency_json"]), interventions=interventions,
         )
         final_id = new_id("snap")
+        timer = self._timers.pop(workspace.id, None)
+        if timer:
+            timer.cancel()
         with self.repo.connect(write=True) as conn:
             conn.execute("UPDATE attempts SET status=?, finished_at=?, finish_reason=? WHERE attempt_id=?",
                          (status, at, reason, workspace.id))
@@ -429,7 +504,7 @@ class WorkspaceManager:
             with self.repo.connect(write=True) as conn:
                 record_event(conn, workspace, event_type="ai_run_cancelled_at_task_end", actor="system",
                              source="lifecycle", correlation_id=run_id,
-                             payload={"runId": run_id, "status": outcome["status"]})
+                             payload={"runId": run_id, "status": outcome["status"], "late": status == "timed_out"})
         return self.attempt(workspace.id)
 
     def detail(self, workspace):
@@ -453,15 +528,27 @@ class WorkspaceManager:
             return workspace
         return Workspace(study_id, task_id=task_id)
 
-    def add_note(self, study_id, task_id, attempt_id, kind, text):
+    def add_note(self, study_id, task_id, attempt_id, kind, text, probe=None):
         workspace = self._record_workspace(study_id, task_id, attempt_id)
+        probe = probe or {}
+        if kind == "navigation_probe":
+            if not probe.get("target") or not probe.get("startTs") or not probe.get("endTs"):
+                raise Invalid("A navigation probe needs a target and start and end times.")
+            try:
+                start, end = (datetime.fromisoformat(probe[key]) for key in ("startTs", "endTs"))
+                if end < start or (start.tzinfo is None) != (end.tzinfo is None):
+                    raise ValueError
+            except ValueError:
+                raise Invalid("Navigation probe times must be ISO timestamps with the end after the start.") from None
+        elif probe:
+            raise Invalid("Only a navigation probe takes a target or times.")
         note = dict(noteId=new_id("note"), studyId=study_id, taskId=workspace.task_id, attemptId=attempt_id,
                     createdAt=stamp(), kind=kind, text=text)
         with self.repo.connect(write=True) as conn:
             conn.execute("INSERT INTO notes VALUES (?,?,?,?,?,?,?)", tuple(note.values()))
             record_event(conn, workspace, event_type=kind, actor="experimenter", source="note",
-                         correlation_id=note["noteId"])
-        return note
+                         correlation_id=note["noteId"], payload=probe or None)
+        return {**note, **probe}
 
     def add_assessment(self, study_id, task_id, attempt_id, instrument, responses, actor):
         workspace = self._record_workspace(study_id, task_id, attempt_id)

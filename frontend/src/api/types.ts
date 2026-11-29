@@ -155,7 +155,9 @@ export interface GameState {
 
 export interface Session {
   sessionId: string;
-  condition: Condition;
+  /** Absent for participants in a study attempt, who receive `features` instead. */
+  condition?: Condition;
+  features?: { history: boolean; adaptive: boolean };
   selectedGame: GameId;
   adaptationEnabled: boolean;
   aiMode: "local" | "fallback";

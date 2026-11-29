@@ -311,7 +311,9 @@ def test_reload_retry_timeout_and_missing_recovery(study_app, monkeypatch):
         assert ended["finishReason"] == "cap" and ended["finishedAt"] == first["deadlineAt"]
         assert finish(client, a1)["finishedAt"] == ended["finishedAt"]
         assert ok(client.get(f"/api/games/valorant/state", headers=workspace(a1)))["values"][SENS]["value"] == 0.77
-        assert prepare(client, study, "A2").json()["error"] == "dependency_missing"
+        carried = ok(prepare(client, study, "A2"))          # a timed-out A1 is a labelled, usable prerequisite
+        assert carried["dependency"]["sourceAttemptIds"] == [a1["attemptId"]]
+        assert detail(client, carried)["dependency"]["sourceStatus"] == "timed_out"
         assert prepare(client, study, "A2", {"sourceAttemptOverride": "default"}).status_code == 403
         override = ok(prepare(client, study, "A2", {"sourceAttemptOverride": "default", "reason": "Missing A1"}, EXP))
         assert override["dependency"] == {"status": "overridden", "sourceAttemptIds": []}

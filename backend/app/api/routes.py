@@ -36,6 +36,15 @@ def attempt_workspace(request: Request):
     return workspace if workspace and workspace.attempt_id else None
 
 
+def participant_session(request: Request, session: dict[str, Any]) -> dict[str, Any]:
+    """Participants in an attempt workspace learn which features exist, never the study condition."""
+    if attempt_workspace(request) is None or actor_for(request) == "experimenter":
+        return session
+    adaptive = session.get("condition") == "adaptive"
+    return {**{key: value for key, value in session.items() if key != "condition"},
+            "features": {"history": adaptive, "adaptive": adaptive}}
+
+
 def require_study_game(request: Request, game: str) -> None:
     workspace = attempt_workspace(request)
     if workspace and game != workspace.game:
@@ -229,7 +238,7 @@ def get_session(request: Request) -> dict[str, Any]:
     s = svc(request)
     conn = s.store.connect()
     try:
-        return s.store.session(conn)
+        return participant_session(request, s.store.session(conn))
     finally:
         conn.close()
 
@@ -247,7 +256,7 @@ def put_session(body: SessionUpdate, request: Request) -> dict[str, Any]:
             require_experimenter(request)
     conn = s.store.connect()
     try:
-        return s.store.update_session(conn, **body.model_dump(exclude_none=True))
+        return participant_session(request, s.store.update_session(conn, **body.model_dump(exclude_none=True)))
     finally:
         conn.close()
 

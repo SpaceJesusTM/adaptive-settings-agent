@@ -11,6 +11,7 @@ import { ValorantMenu } from "./games/valorant/ValorantMenu";
 import { AttemptFlow, StudyLanding } from "./study/StudyFlow";
 import { isStudyAttempt, studyLink, workspaceId } from "./study/location";
 import { useAppStore } from "./store/useAppStore";
+import { sessionAdaptive } from "./store/features";
 
 function GameSurface({ game }: { game: GameId }) {
   const view = useGameView(game);
@@ -64,7 +65,7 @@ function Platform({ taskCard, initialize = true }: { taskCard?: ReactNode; initi
   }
 
   const game = session.selectedGame;
-  const adaptive = session.condition === "adaptive";
+  const adaptive = sessionAdaptive(session);
   const showDockedAdaptive = adaptive && !detachedWorkspaceActive;
   return (
     <div className={`app game-${game} ${adaptive ? "cond-adaptive" : "cond-baseline"}`} data-game={game}>

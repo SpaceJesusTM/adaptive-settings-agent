@@ -18,6 +18,8 @@ from .workspaces import WINDOW_HEADER, WORKSPACE_HEADER, actor_for
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 CAPTURE_BYTES = 24_000
 GAME_PATH = re.compile(r"^/api/games/([^/]+)/([^/]+)")
+DISCOVER_PATH = re.compile(r"^/api/games/([^/]+)/relevant-now(/refresh)?$")
+DISCOVER_BYTES = 500_000
 
 
 def sanitize(value, *, keep_chat=True, depth=0):
@@ -118,6 +120,8 @@ class StudyAuditMiddleware:
                 path.endswith("/search") or path == "/api/cross-game/compare"
             ))
             request_body, response_body = BoundedBody(), BoundedBody()
+            discover = DISCOVER_PATH.match(path) if method in {"GET", "POST"} else None
+            discover_body = bytearray()
             cursor = 0
             status = 500
 
@@ -131,8 +135,11 @@ class StudyAuditMiddleware:
                 nonlocal status
                 if message["type"] == "http.response.start":
                     status = message["status"]
-                elif message["type"] == "http.response.body" and audit:
-                    response_body.append(message.get("body", b""))
+                elif message["type"] == "http.response.body":
+                    if audit:
+                        response_body.append(message.get("body", b""))
+                    if discover and len(discover_body) < DISCOVER_BYTES:
+                        discover_body.extend(message.get("body", b""))
                 await send(message)
 
             if method in MUTATING:
@@ -149,6 +156,34 @@ class StudyAuditMiddleware:
                 if audit:
                     self._record(manager, workspace, services, request, request_body, response_body, status,
                                  cursor, at, actor)
+                if discover and status == 200 and (attempt is None or attempt["status"] == "in_progress"):
+                    self._record_discover(manager, workspace, services, discover.group(1), bytes(discover_body), at)
+
+    @staticmethod
+    def _record_discover(manager, workspace, services, game, body, at):
+        """Log each newly generated Discover card set once, at the study layer, so offers can be joined to later actions."""
+        try:
+            data = json.loads(body)
+        except (ValueError, UnicodeError):
+            return
+        cards = [{"cardId": card.get("cardId"), "kind": card.get("kind"), "settingId": card.get("settingId")}
+                 for card in (data.get("items") or []) if isinstance(card, dict)] if isinstance(data, dict) else []
+        if not cards or game not in services.registry.games:
+            return
+        if not workspace.attempt_id:
+            with closing(services.store.connect()) as conn:
+                workspace = replace(workspace, game=game, condition=services.store.session(conn)["condition"])
+        created = data.get("createdAt")
+        last = manager.repo.row(
+            "SELECT payload_json FROM study_events WHERE workspace_id = ? AND type = 'discover_offered' "
+            "AND game = ? ORDER BY seq DESC LIMIT 1", (workspace.id, game))
+        if last is not None:
+            previous = loads(last["payload_json"])
+            if previous.get("createdAt") == created and previous.get("cards") == cards:
+                return
+        with manager.repo.connect(write=True) as conn:
+            record_event(conn, workspace, event_type="discover_offered", actor="system", source="audit", ts=at,
+                         payload={"trigger": data.get("trigger"), "createdAt": created, "cards": cards})
 
     @staticmethod
     def _record(manager, workspace, services, request, request_body, response_body, status, cursor, at, actor):

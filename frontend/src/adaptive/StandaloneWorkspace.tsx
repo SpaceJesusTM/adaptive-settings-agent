@@ -10,6 +10,7 @@ import { EMPTY, useAppStore } from "../store/useAppStore";
 import { AdaptiveWorkspace } from "./AdaptiveWorkspace";
 import { PreferencesPanel, TracePanel } from "./AssistantPanel";
 import { Chat } from "./Chat";
+import { sessionAdaptive } from "../store/features";
 
 export function StandaloneWorkspace() {
   const session = useAppStore((s) => s.session)!;
@@ -28,8 +29,9 @@ export function StandaloneWorkspace() {
     if (!experimenterMode && chatTab === "trace") setChatTab("main");
   }, [experimenterMode, chatTab]);
 
+  const adaptiveSession = sessionAdaptive(session);
   useEffect(() => {
-    if (recalled || session.condition !== "adaptive") return;
+    if (recalled || !adaptiveSession) return;
     writeDetachedLease(TAB_SENDER_ID);
     broadcastSync({ type: "workspace_attached" });
     const hb = window.setInterval(() => {
@@ -66,7 +68,7 @@ export function StandaloneWorkspace() {
       clearDetachedLease(TAB_SENDER_ID);
       broadcastSync({ type: "workspace_closed" });
     };
-  }, [recalled, session.condition]);
+  }, [recalled, adaptiveSession]);
 
   const dockBack = () => {
     trackStudyEvent("workspace_docked");
@@ -119,7 +121,7 @@ export function StandaloneWorkspace() {
     );
   }
 
-  if (session.condition !== "adaptive") {
+  if (!adaptiveSession) {
     return (
       <div className="standalone-shell">
         <header className="studybar standalone-bar">

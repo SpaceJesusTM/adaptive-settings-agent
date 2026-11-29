@@ -21,7 +21,8 @@ router = APIRouter(prefix="/api/study", tags=["study"])
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 FinishReason = Literal["declared", "cap", "abandoned", "experimenter_stop"]
-NoteKind = Literal["note", "hint", "intervention", "interruption", "prompted_discovery"]
+NoteKind = Literal["note", "hint", "intervention", "interruption", "prompted_discovery", "navigation_probe"]
+Timestamp = Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=40)]
 
 
 class StudyCreate(BaseModel):
@@ -58,8 +59,16 @@ class ClientEvent(BaseModel):
     clientWindowId: Identifier | None = None
 
 
+class ClientQueueMeta(BaseModel):
+    """Counts of event flushes that failed or events the browser queue had to drop since the last good batch."""
+    reportId: Identifier
+    failedFlushes: int = Field(default=0, ge=0, le=1_000_000)
+    droppedEvents: int = Field(default=0, ge=0, le=1_000_000)
+
+
 class EventBatch(BaseModel):
     events: list[ClientEvent] = Field(max_length=100)
+    meta: ClientQueueMeta | None = None
 
 
 class RecordLocation(BaseModel):
@@ -70,6 +79,10 @@ class RecordLocation(BaseModel):
 class Note(RecordLocation):
     kind: NoteKind
     text: Text
+    target: Identifier | None = None
+    startTs: Timestamp | None = None
+    endTs: Timestamp | None = None
+    outcome: Identifier | None = None
 
 
 class Assessment(RecordLocation):
@@ -189,6 +202,7 @@ async def events(body: EventBatch, request: Request):
         if item.workspaceId not in workspaces:
             workspaces[item.workspaceId] = manager.workspace(item.workspaceId)
     accepted = 0
+    meta = body.meta
     async with AsyncExitStack() as stack:
         for study_id in sorted({w.study_id for w in workspaces.values()}):
             await stack.enter_async_context(manager.lock(Workspace(study_id)))
@@ -199,15 +213,28 @@ async def events(body: EventBatch, request: Request):
                     session = manager.services(workspace).store.session(conn)
                 workspaces[workspace_id] = Workspace(workspace.study_id, game=session["selectedGame"],
                                                     condition=session["condition"])
+        late = {}
+        for workspace_id, workspace in workspaces.items():
+            late[workspace_id] = bool(workspace.attempt_id) and manager.attempt(workspace.attempt_id)["status"] in {
+                "completed", "timed_out", "abandoned"}
         with manager.repo.connect(write=True) as conn:
             for item in body.events:
                 keep_chat = manager.default.settings.store_chat_history
                 payload = sanitize(item.payload, keep_chat=keep_chat)
+                if late[item.workspaceId]:
+                    payload = {**payload, "receivedAfterFinish": True}
                 accepted += record_event(
                     conn, workspaces[item.workspaceId], event_type=item.type, actor=actor, source="ui",
                     client_window_id=item.clientWindowId or request.headers.get(WINDOW_HEADER, "")[:120] or None,
                     setting_id=item.settingId, correlation_id=item.correlationId, payload=payload,
                     client_ts=item.clientTs, client_event_id=item.clientEventId,
+                )
+            if meta and body.events and (meta.failedFlushes or meta.droppedEvents):
+                record_event(
+                    conn, workspaces[body.events[0].workspaceId], event_type="client_telemetry_gap", actor=actor,
+                    source="ui", client_window_id=request.headers.get(WINDOW_HEADER, "")[:120] or None,
+                    payload={"failedFlushes": meta.failedFlushes, "droppedEvents": meta.droppedEvents},
+                    client_ts=body.events[0].clientTs, client_event_id=f"gap-{meta.reportId}",
                 )
     return {"accepted": accepted, "duplicates": len(body.events) - accepted}
 
@@ -219,7 +246,8 @@ async def add_note(studyId: str, body: Note, request: Request):
     manager.study(studyId)
     async with manager.lock(Workspace(studyId)):
         await manager.expire_study(studyId)
-        return manager.add_note(studyId, body.taskId, body.attemptId, body.kind, body.text)
+        return manager.add_note(studyId, body.taskId, body.attemptId, body.kind, body.text,
+                                probe=body.model_dump(include={"target", "startTs", "endTs", "outcome"}, exclude_none=True))
 
 
 @router.post("/studies/{studyId}/assessments")

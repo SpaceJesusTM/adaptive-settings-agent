@@ -5,7 +5,7 @@ import { TAB_SENDER_ID } from "../lib/sync";
 export type AttemptStatus = "prepared" | "in_progress" | "completed" | "timed_out" | "abandoned";
 export type TaskStatus = AttemptStatus | "not_started" | "unavailable";
 export type FinishReason = "declared" | "cap" | "abandoned" | "experimenter_stop";
-export type NoteKind = "note" | "hint" | "intervention" | "interruption" | "prompted_discovery";
+export type NoteKind = "note" | "hint" | "intervention" | "interruption" | "prompted_discovery" | "navigation_probe";
 
 export interface ProtocolTask {
   taskId: string;
@@ -73,7 +73,7 @@ export const studyApi = {
     "POST", `${attemptPath(attempt)}/finish`, { reason, clientWindowId: TAB_SENDER_ID }, experimenter ? exp : { actor: "participant" },
   ),
   detail: (attempt: string) => request<unknown>("GET", `${attemptPath(attempt)}/detail`, undefined, exp),
-  note: (study: string, body: { taskId?: string; attemptId?: string; kind: NoteKind; text: string }) =>
+  note: (study: string, body: { taskId?: string; attemptId?: string; kind: NoteKind; text: string; target?: string; startTs?: string; endTs?: string; outcome?: string }) =>
     request<unknown>("POST", `${studyPath(study)}/notes`, body, exp),
   assessment: (study: string, body: { taskId?: string; attemptId?: string; instrument: string; responses: Record<string, unknown> }) =>
     request<unknown>("POST", `${studyPath(study)}/assessments`, body, exp),

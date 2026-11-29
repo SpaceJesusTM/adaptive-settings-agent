@@ -4,6 +4,7 @@ import { useState } from "react";
 import { api } from "../../api/client";
 import { gameName } from "../../lib/format";
 import { useAppStore } from "../../store/useAppStore";
+import { sessionAdaptive } from "../../store/features";
 
 export function ExperimenterDrawer({ onClose }: { onClose: () => void }) {
   const session = useAppStore((s) => s.session)!;
@@ -19,7 +20,7 @@ export function ExperimenterDrawer({ onClose }: { onClose: () => void }) {
   const setExperimenterMode = useAppStore((s) => s.setExperimenterMode);
   const [scenario, setScenario] = useState(session.scenario ?? "default");
   const [confirm, setConfirm] = useState<null | "full" | "ai_only">(null);
-  const adaptive = session.condition === "adaptive";
+  const adaptive = sessionAdaptive(session);
   const hw = session.hardware;
 
   const exportState = async () => {

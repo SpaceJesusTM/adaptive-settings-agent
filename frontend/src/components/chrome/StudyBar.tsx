@@ -6,6 +6,7 @@ import { gameName } from "../../lib/format";
 import { EMPTY, useAppStore } from "../../store/useAppStore";
 import { ExperimenterDrawer } from "./ExperimenterDrawer";
 import { SearchBox } from "./SearchBox";
+import { sessionAdaptive } from "../../store/features";
 
 export function ModelStatusPill({ compact = false }: { compact?: boolean }) {
   const status = useAppStore((s) => s.modelStatus);
@@ -76,7 +77,7 @@ export function StudyBar() {
   const [controlsOpen, setControlsOpen] = useState(false);
 
   const game = session.selectedGame;
-  const adaptive = session.condition === "adaptive";
+  const adaptive = sessionAdaptive(session);
   const pendingCount = proposals
     .filter((p) => p.status === "pending")
     .reduce((n, p) => n + p.items.filter((i) => i.status === "pending").length, 0);

@@ -261,12 +261,7 @@ def _timed_out_chain(api, clock, prerequisite):
     return study, source, "A4"
 
 
-TIMED_OUT_XFAIL = pytest.mark.xfail(strict=True, reason="D-TIMEOUT-PREREQ: dependency requires status='completed'")
-
-
-@pytest.mark.parametrize("prerequisite", [
-    pytest.param("A1", marks=TIMED_OUT_XFAIL), pytest.param("A2", marks=TIMED_OUT_XFAIL),
-    pytest.param("A3", marks=TIMED_OUT_XFAIL)])
+@pytest.mark.parametrize("prerequisite", ["A1", "A2", "A3"])
 def test_timed_out_prerequisite_commits_are_usable_and_labelled_not_blocked(api, clock, prerequisite):
     study, source, nxt = _timed_out_chain(api, clock, prerequisite)
     response = prepare(api, study, nxt)
@@ -275,11 +270,12 @@ def test_timed_out_prerequisite_commits_are_usable_and_labelled_not_blocked(api,
     assert attempt["dependency"]["sourceAttemptIds"] == [source["attemptId"]]
     label = json.dumps(detail(api, attempt)["dependency"])
     assert "timed_out" in label, "the dependency must say the source attempt timed out, never pose as a clean completion"
+    assert detail(api, attempt)["dependency"]["sourceStatus"] == "timed_out"
+    assert "sourceStatus" not in json.dumps(attempt), "the participant-facing attempt view stays unlabelled"
     if prerequisite == "A3":
         assert detail(api, attempt)["dependency"]["recoveryTarget"] == 80
 
 
-@pytest.mark.xfail(strict=True, reason="D-TIMEOUT-PREREQ: dependency requires status='completed'")
 def test_experimenter_can_explicitly_select_a_timed_out_attempt_as_source(api, clock):
     study, source, nxt = _timed_out_chain(api, clock, "A2")
     response = prepare(api, study, nxt, {"reason": "A2 hit the cap", "sourceAttemptOverride": source["attemptId"]}, EXP)
@@ -617,13 +613,14 @@ def _cap_passes_during_ai_run(api, fake_model_holder, monkeypatch):
     return study, b2, run, before
 
 
-@pytest.mark.xfail(strict=True, reason="D-LATE-LAZY: runs are cancelled only when Finish/expiry is processed, so an "
-                                       "answer that lands between the deadline and the next request is persisted")
 def test_ai_answer_landing_after_the_cap_but_before_lazy_finalisation_is_not_persisted(
         api, acc_app, fake_model_holder, connected_ollama, monkeypatch):
-    _study, b2, _run, before = _cap_passes_during_ai_run(api, fake_model_holder, monkeypatch)
+    _study, b2, run, before = _cap_passes_during_ai_run(api, fake_model_holder, monkeypatch)
     assert values(api, b2, "cs2") == before
-    assert attempt_tables(acc_app, b2)["proposals"] == [], "a proposal created after the deadline must not land"
+    tables = attempt_tables(acc_app, b2)
+    assert tables["proposals"] == [], "a proposal created after the deadline must not land"
+    run_row = next(r for r in tables["agent_runs"] if r["id"] == run["runId"])
+    assert run_row["status"] == "cancelled", "a run still open at the deadline is cancelled, never succeeded"
 
 
 def test_ai_answer_landing_after_the_cap_is_labelled_late_and_never_scored_or_counted_as_a_draft(
@@ -635,7 +632,9 @@ def test_ai_answer_landing_after_the_cap_is_labelled_late_and_never_scored_or_co
     assert info["finalSnapshot"]["values"] == info["initialSnapshot"]["values"]
     assert info["score"]["finalPoints"] == info["score"]["initialPoints"]
     proposals = export(api, study)["attemptDatabases"][b2["attemptId"]]["proposals"]
-    assert proposals and all(p["late_after_finish"] is True for p in proposals)
+    assert all(p["late_after_finish"] is True for p in proposals)        # none lands now; any that did stays labelled
+    late = [e for e in export(api, study)["events"] if e["type"] == "ai_run_cancelled_at_task_end"]
+    assert late and all(loads(e["payload_json"])["late"] is True for e in late)
 
 
 def test_proposal_persisted_after_finish_is_labelled_and_excluded_from_score(api, acc_app):
@@ -710,7 +709,6 @@ def test_experimenter_intervention_is_attributed_and_excluded_from_participant_c
     assert [m for m in detail(api, b1)["dependency"]["copiedEvents"]].__len__() == 1
 
 
-@pytest.mark.xfail(strict=True, reason="D-SCORE-ACTOR: scores omit who made the scored change")
 def test_experimenter_made_exact_changes_are_flagged_in_the_score(api):
     study = create(api)
     reach(api, study, "A3")
@@ -723,6 +721,9 @@ def test_experimenter_made_exact_changes_are_flagged_in_the_score(api):
     score = detail(api, a3)["score"]
     assert score["success"] is True      # committed values are what they are...
     assert "experimenter" in json.dumps(score), "...but the experimenter authorship must be visible in the score record"
+    assert score["experimenterAssisted"] is True
+    assert {c["settingId"]: c["changedBy"] for c in score["criteria"]}[VAL_VOL] == ["experimenter"]
+    assert all(c["experimenterAssisted"] for c in score["criteria"] if c["changedBy"])
 
 
 # --------------------------------------------------------------- 10. missing recovery prerequisite
@@ -759,7 +760,6 @@ def test_missing_recovery_prerequisite_unavailable_path_and_labelled_unscored_de
                for e in data["events"])
 
 
-@pytest.mark.xfail(strict=True, reason="D-TRIVIAL-RECOVERY: net-zero exact-task volume change gives an automatic recovery success")
 def test_recovery_probe_with_nothing_to_recover_is_not_reported_as_a_success(api):
     study = create(api)
     run_task(api, study, "A1")
@@ -768,6 +768,7 @@ def test_recovery_probe_with_nothing_to_recover_is_not_reported_as_a_success(api
     response = prepare(api, study, "A4")
     if response.status_code != 200:                                      # refusing the probe is acceptable
         assert response.json()["error"] == "dependency_missing"
+        assert prepare(api, study, "A4", actor=EXP).json()["details"]["reason"] == "volume_change_unavailable"
         return
     a4 = response.json()
     start(api, a4)
@@ -913,13 +914,12 @@ def test_buffered_ui_events_after_finish_are_consistent_attributed_deduplicated_
     assert data["validation"]["reconstruction"][b2["attemptId"]]["matches"]
 
 
-@pytest.mark.xfail(strict=True, reason="D-EVENT-LATE-LABEL: post-Finish UI events carry no explicit 'after finish' label")
 def test_post_finish_ui_events_carry_an_explicit_late_label(api):
     study = create(api)
     a1 = run_task(api, study, "A1")
     ok(api.post("/api/study/events", json={"events": [_ui("late-label-1", a1["workspaceId"])]}))
     row = next(e for e in export(api, study)["events"] if e["client_event_id"] == "late-label-1")
-    assert "late" in row["payload_json"] or "afterFinish" in row["payload_json"] or "buffered" in row["payload_json"]
+    assert loads(row["payload_json"])["receivedAfterFinish"] is True
 
 
 def test_events_for_an_unknown_workspace_are_rejected_without_recording_anything(api):
@@ -1040,14 +1040,15 @@ def test_participant_study_payloads_do_not_leak_condition_rubric_or_other_tasks(
     assert not problems, problems
 
 
-@pytest.mark.xfail(strict=True, reason="D-LEAK-SESSION: GET /api/session returns the study condition to participants")
 def test_participant_session_endpoint_does_not_expose_the_condition(api):
     study = create(api)
     a1 = ok(prepare(api, study, "A1"))
     start(api, a1)
     problems = []
-    _scan("session", ok(api.get("/api/session", headers=ws(a1))), problems)
+    session = ok(api.get("/api/session", headers=ws(a1)))
+    _scan("session", session, problems)
     assert not problems, problems
+    assert session["features"] == {"history": False, "adaptive": False}
 
 
 def test_participant_cannot_read_admin_traces_or_experimenter_endpoints(api):

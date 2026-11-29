@@ -28,6 +28,7 @@ import type {
 } from "../api/types";
 import { derivePreset } from "../lib/availability";
 import { displayValue, rowDomId, sameValue } from "../lib/format";
+import { sessionAdaptive, sessionHistory } from "./features";
 import { detachedLink, isStudyAttempt, workspaceId } from "../study/location";
 import { configureStudyEvents, studyWorkspaceActive, trackStudyEvent } from "../study/events";
 import { broadcastSync, clearDetachedLease, isDetachedLeaseAlive, subscribeSync } from "../lib/sync";
@@ -273,7 +274,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
   setExperimenterMode: (on) => {
-    set((state) => ({ experimenterMode: on, historyOpen: state.historyOpen && (on || state.session?.condition === "adaptive") }));
+    set((state) => ({ experimenterMode: on, historyOpen: state.historyOpen && (on || sessionHistory(state.session)) }));
     try {
       if (typeof window !== "undefined") {
         window.sessionStorage.setItem("csc2524.experimenter", on ? "1" : "0");
@@ -318,12 +319,12 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (!isStudyAttempt() || activeGame === "valorant") void get().loadCrosshairProfiles();
       set({ ready: true });
       void get().refreshModelStatus();
-      if (session.condition === "adaptive" && !isStudyAttempt()) {
+      if (sessionAdaptive(session) && !isStudyAttempt()) {
         await get().refreshAdaptive(activeGame);
       }
       if (!syncUnsubscribe && typeof window !== "undefined") {
         const isSelfDetached = new URLSearchParams(window.location.search).get("view") === "workspace";
-        if (!isSelfDetached && session.condition === "adaptive" && isDetachedLeaseAlive()) {
+        if (!isSelfDetached && sessionAdaptive(session) && isDetachedLeaseAlive()) {
           set({ detachedWorkspaceActive: true });
           broadcastSync({ type: "workspace_ping" });
         }
@@ -339,7 +340,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               const cur = get().session?.selectedGame;
               if (cur) {
                 void get().refreshState(cur);
-                if (get().session?.condition === "adaptive") void get().refreshAdaptive(cur);
+                if (sessionAdaptive(get().session)) void get().refreshAdaptive(cur);
               }
             }
           }, 1200);
@@ -352,7 +353,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               void api.session().then((fresh) => {
                 set((state) => ({
                   session: fresh,
-                  historyOpen: state.historyOpen && (fresh.condition === "adaptive" || state.experimenterMode),
+                  historyOpen: state.historyOpen && (sessionHistory(fresh) || state.experimenterMode),
                 }));
                 syncWorkspaceUrlGame(fresh.selectedGame);
                 const targets = fresh.selectedGame && fresh.selectedGame !== msg.game
@@ -360,7 +361,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                   : [msg.game];
                 for (const g of targets) {
                   void get().refreshState(g);
-                  if (fresh.condition === "adaptive") void get().refreshAdaptive(g);
+                  if (sessionAdaptive(fresh)) void get().refreshAdaptive(g);
                 }
                 if (targets.includes("valorant")) void get().loadCrosshairProfiles();
               }).catch(() => undefined);
@@ -387,7 +388,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 const cur = get().session?.selectedGame;
                 if (cur) {
                   void get().refreshState(cur);
-                  if (get().session?.condition === "adaptive") void get().refreshAdaptive(cur);
+                  if (sessionAdaptive(get().session)) void get().refreshAdaptive(cur);
                 }
               }
             }
@@ -396,7 +397,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             const cur = get().session?.selectedGame;
             if (cur) {
               void get().refreshState(cur);
-              if (get().session?.condition === "adaptive") void get().refreshAdaptive(cur);
+              if (sessionAdaptive(get().session)) void get().refreshAdaptive(cur);
               if (cur === "valorant") void get().loadCrosshairProfiles();
             }
             if (!isSelfDetached && get().detachedWorkspaceActive && !isDetachedLeaseAlive() && (!detachedWindowRef || detachedWindowRef.closed)) {
@@ -438,7 +439,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   refreshAdaptive: async (game) => {
     const session = get().session;
-    if (!session || session.condition !== "adaptive" || !studyWorkspaceActive()) return;
+    if (!session || !sessionAdaptive(session) || !studyWorkspaceActive()) return;
     const [proposals, chat, profile] = await Promise.all([
       api.proposals(game, "pending"),
       api.thread(game),
@@ -817,7 +818,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setHistoryOpen: (open) => {
-    if (open && get().session?.condition !== "adaptive" && !get().experimenterMode) return;
+    if (open && !sessionHistory(get().session) && !get().experimenterMode) return;
     set({ historyOpen: open });
     const game = get().session?.selectedGame;
     if (open && game) void get().loadHistory(game);
@@ -833,7 +834,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   undo: async (batch) => {
-    if (get().session?.condition !== "adaptive" && !get().experimenterMode) return;
+    if (!sessionHistory(get().session) && !get().experimenterMode) return;
     try {
       await api.undo(batch.batchId);
       get().toast("success", `Undid: ${batch.label ?? batch.sourceLabel}`);
@@ -848,7 +849,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   undoById: async (game, batchId) => {
-    if (get().session?.condition !== "adaptive" && !get().experimenterMode) return;
+    if (!sessionHistory(get().session) && !get().experimenterMode) return;
     try {
       await api.undo(batchId);
       get().toast("success", "Undid change.");
@@ -863,7 +864,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   restageHistoryBatch: async (batch) => {
-    if (get().session?.condition !== "adaptive" && !get().experimenterMode) return;
+    if (!sessionHistory(get().session) && !get().experimenterMode) return;
     try {
       const res = await api.restageHistory(batch.batchId);
       await get().refreshAdaptive(batch.game);
@@ -1297,7 +1298,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const cur = get().session?.selectedGame;
     if (cur) {
       await get().refreshState(cur);
-      if (get().session?.condition === "adaptive") await get().refreshAdaptive(cur);
+      if (sessionAdaptive(get().session)) await get().refreshAdaptive(cur);
     }
   },
 }));

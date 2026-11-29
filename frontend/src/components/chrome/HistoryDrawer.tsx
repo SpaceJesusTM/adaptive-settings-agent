@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { HistoryBatch } from "../../api/types";
 import { gameName, timeAgo } from "../../lib/format";
 import { useAppStore } from "../../store/useAppStore";
+import { sessionHistory } from "../../store/features";
 
 function batchTitle(batch: HistoryBatch) {
   const proposed = batch.originalProposalCount;
@@ -14,7 +15,7 @@ export function HistoryDrawer() {
   const open = useAppStore((s) => s.historyOpen);
   const setOpen = useAppStore((s) => s.setHistoryOpen);
   const game = useAppStore((s) => s.session?.selectedGame);
-  const adaptive = useAppStore((s) => s.session?.condition === "adaptive");
+  const adaptive = useAppStore((s) => sessionHistory(s.session));
   const experimenter = useAppStore((s) => s.experimenterMode);
   const history = useAppStore((s) => (game ? s.history[game] : undefined));
   const undo = useAppStore((s) => s.undo);

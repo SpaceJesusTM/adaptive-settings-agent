@@ -123,8 +123,9 @@ def record_task_boundary(conn, task, mapping):
 
 
 def copy_study_inspections(conn, store, session_id, repo, source):
-    """Snapshot only deliberate UI inspections from the selected completed A1."""
-    if source["task_id"] != "A1" or source["game"] != "valorant" or source["status"] != "completed":
+    """Snapshot only deliberate UI inspections from the selected A1 (completed, timed out, or an explicit override)."""
+    if (source["task_id"] != "A1" or source["game"] != "valorant" or source["status"] == "prepared"
+            or not source["started_at"] or not source["finished_at"]):
         return
     start = datetime.fromisoformat(source["started_at"])
     finish = datetime.fromisoformat(source["finished_at"])
@@ -159,7 +160,8 @@ def copy_study_inspections(conn, store, session_id, repo, source):
         conn.execute(
             "INSERT INTO evidence(id, kind, game, setting_id, detail, session_id, created_at) VALUES (?,?,?,?,?,?,?)",
             (new_id("evd"), STUDY_INSPECTION_KIND, source["game"], setting_id,
-             dumps({"sourceAttemptId": source["attempt_id"], "sourceEvents": events, "count": len(events)}),
+             dumps({"sourceAttemptId": source["attempt_id"], "sourceStatus": source["status"],
+                    "sourceEvents": events, "count": len(events)}),
              session_id, events[-1]["observedAt"]),
         )
 

@@ -11,6 +11,22 @@ PROTECTED_IDS = {
 }
 
 
+AGENT_SOURCES = {"ai_applied", "fallback_applied"}
+
+
+def change_actor(event):
+    """Who made a committed change: the experimenter, a participant who applied an AI proposal, or the participant."""
+    if event.get("actor") == "experimenter":
+        return "experimenter"
+    if event.get("source") in AGENT_SOURCES:
+        return "agent-applied"
+    return "participant" if event.get("actor") == "participant" else "unknown"
+
+
+def changed_by(events, setting_id):
+    return list(dict.fromkeys(change_actor(e) for e in events if e["setting_id"] == setting_id))
+
+
 def protected_settings(registry, game):
     return {
         setting.id for setting in registry.settings(game)
@@ -21,13 +37,15 @@ def protected_settings(registry, game):
     }
 
 
-def score_attempt(task, rubric, initial, final, events, registry, dependency):
+def score_attempt(task, rubric, initial, final, events, registry, dependency, *, interventions=0):
     kind = task["kind"]
+    source_status = dependency.get("sourceStatus")
     if kind == "personal":
-        return {"kind": kind, "scored": False}
+        return {"kind": kind, "scored": False, "sourceStatus": source_status}
     if kind == "recovery":
         if dependency["status"] != "resolved":
-            return {"kind": kind, "scored": False, "reason": "volume_history_unavailable"}
+            return {"kind": kind, "scored": False, "reason": "volume_history_unavailable",
+                    "sourceStatus": source_status}
         criteria = [{"settingId": rubric["recoverySettingId"], "full": [dependency["recoveryTarget"]], "partial": []}]
     else:
         criteria = rubric["criteria"]
@@ -45,9 +63,11 @@ def score_attempt(task, rubric, initial, final, events, registry, dependency):
     items = []
     for criterion in criteria:
         sid = criterion["settingId"]
+        actors = changed_by(events, sid)
         items.append({"settingId": sid, "before": initial[sid], "after": final[sid],
                       "initialPoints": points(initial[sid], criterion),
-                      "finalPoints": points(final[sid], criterion)})
+                      "finalPoints": points(final[sid], criterion),
+                      "changedBy": actors, "experimenterAssisted": "experimenter" in actors})
     maximum = len(items)
     before = sum(c["initialPoints"] for c in items)
     after = sum(c["finalPoints"] for c in items)
@@ -58,7 +78,8 @@ def score_attempt(task, rubric, initial, final, events, registry, dependency):
         "initialPartialCount": sum(c["initialPoints"] == 0.5 for c in items),
         "fullCount": sum(c["finalPoints"] == 1 for c in items),
         "partialCount": sum(c["finalPoints"] == 0.5 for c in items), "criteria": items,
-        "finalChanges": changed,
+        "finalChanges": changed, "sourceStatus": source_status,
+        "experimenterAssisted": interventions > 0 or any(change_actor(e) == "experimenter" for e in events),
     }
     if kind == "goal":
         protected = protected_settings(registry, task["game"])
@@ -76,4 +97,5 @@ def score_attempt(task, rubric, initial, final, events, registry, dependency):
         if kind == "recovery":
             changes = [e for e in events if e["setting_id"] in expected]
             result["method"] = changes[-1]["source"] if changes else None
+            result["methodActor"] = change_actor(changes[-1]) if changes else None
     return result

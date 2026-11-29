@@ -15,7 +15,7 @@ from .workspaces import Workspace
 CSV_FIELDS = {
     "attempts": ("attemptId", "studyId", "taskId", "game", "condition", "status", "createdAt", "startedAt",
                  "deadlineAt", "finishedAt", "finishReason", "restartReason", "createdBy", "elapsedMs",
-                 "dependencyStatus", "sourceAttemptIds", "aiPendingMs", "aiPendingWithoutParticipantEventsMs"),
+                 "dependencyStatus", "sourceAttemptIds", "sourceStatus", "aiPendingMs", "aiPendingWithoutParticipantEventsMs"),
     "events": ("seq", "event_id", "ts_utc", "study_id", "task_id", "attempt_id", "workspace_id", "client_window_id",
                "game", "condition", "actor", "source", "type", "correlation_id", "setting_id", "before_json",
                "after_json", "payload_json", "client_ts", "client_event_id"),
@@ -23,7 +23,7 @@ CSV_FIELDS = {
                "unavailabilityId", "maxPoints",
                "initialPoints", "finalPoints", "initialPercent", "finalPercent", "pointGain", "initialFullCount",
                "initialPartialCount", "fullCount",
-               "partialCount", "success", "method", "criteria", "finalChanges", "protectedSettingViolations",
+               "partialCount", "success", "sourceStatus", "experimenterAssisted", "method", "methodActor", "criteria", "finalChanges", "protectedSettingViolations",
                "processViolations", "unintendedFinalChanges"),
 }
 
@@ -190,7 +190,9 @@ def export_study(manager, study_id):
         )
 
     manifest = loads(study["manifest_json"])
-    manifest.update(format="gameplan-study", exportVersion="v1", exportedAt=at)
+    current = manager.manifest()
+    manifest.update(format="gameplan-study", exportVersion="v1", exportedAt=at, gitCommitAtExport=current["gitCommit"],
+                    definitionHashesAtExport=current["definitionHashes"])
     free_workspace = Workspace(study_id)
     free_path = manager.root / study_id / "study-free.db"
     return {
@@ -213,7 +215,8 @@ def export_csv(export, table):
     if table == "attempts":
         rows = [
             {**row, **row["aiTiming"], "dependencyStatus": export["dependencies"][row["attemptId"]]["status"],
-             "sourceAttemptIds": export["dependencies"][row["attemptId"]]["sourceAttemptIds"]}
+             "sourceAttemptIds": export["dependencies"][row["attemptId"]]["sourceAttemptIds"],
+             "sourceStatus": export["dependencies"][row["attemptId"]].get("sourceStatus")}
             for row in rows
         ]
     output = io.StringIO(newline="")

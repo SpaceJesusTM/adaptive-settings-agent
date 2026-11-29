@@ -21,6 +21,9 @@ let pending: Queued[] = [];
 let timer: ReturnType<typeof setTimeout> | undefined;
 let inFlight: Promise<void> | undefined;
 let enabled = !isStudyAttempt();
+// Telemetry that could not be delivered, reported with the next successful batch so the export can show the gap.
+let gaps = { failedFlushes: 0, droppedEvents: 0 };
+export const MAX_PENDING_EVENTS = 1000;
 
 export function configureStudyEvents(getActor: () => boolean) {
   actorMode = getActor;
@@ -39,9 +42,11 @@ function load() {
   if (workspace === loadedWorkspace) return workspace;
   loadedWorkspace = workspace;
   pending = [];
+  gaps = { failedFlushes: 0, droppedEvents: 0 };
   if (workspace) {
     try {
       pending = JSON.parse(sessionStorage.getItem(`gameplan.events.${workspace}`) ?? "[]") as Queued[];
+      gaps = { ...gaps, ...JSON.parse(sessionStorage.getItem(`gameplan.events.gaps.${workspace}`) ?? "{}") };
     } catch {
       pending = [];
     }
@@ -51,7 +56,10 @@ function load() {
 
 function persist() {
   try {
-    if (loadedWorkspace) sessionStorage.setItem(`gameplan.events.${loadedWorkspace}`, JSON.stringify(pending));
+    if (loadedWorkspace) {
+      sessionStorage.setItem(`gameplan.events.${loadedWorkspace}`, JSON.stringify(pending));
+      sessionStorage.setItem(`gameplan.events.gaps.${loadedWorkspace}`, JSON.stringify(gaps));
+    }
   } catch {
     // The in-memory queue remains available if storage is full or blocked.
   }
@@ -83,6 +91,10 @@ export function trackStudyEvent(
       ...ids,
     },
   });
+  if (pending.length > MAX_PENDING_EVENTS) {
+    gaps.droppedEvents += pending.length - MAX_PENDING_EVENTS;
+    pending.splice(0, pending.length - MAX_PENDING_EVENTS);
+  }
   persist();
   schedule();
 }
@@ -95,13 +107,23 @@ export function flushStudyEvents(): Promise<void> {
   const batch = pending.slice(0, nextActor < 0 ? 20 : Math.min(nextActor, 20));
   const workspace = loadedWorkspace;
   let delay = 0;
-  inFlight = request("POST", "/api/study/events", { events: batch.map((item) => item.event) }, { actor, keepalive: true })
+  const reported = { ...gaps };
+  const meta = reported.failedFlushes || reported.droppedEvents ? { reportId: crypto.randomUUID(), ...reported } : undefined;
+  inFlight = request("POST", "/api/study/events", { events: batch.map((item) => item.event), ...(meta ? { meta } : {}) },
+    { actor, keepalive: true })
     .then(() => {
       if (loadedWorkspace !== workspace) return;
       pending.splice(0, batch.length);
+      gaps = { failedFlushes: gaps.failedFlushes - reported.failedFlushes, droppedEvents: gaps.droppedEvents - reported.droppedEvents };
       persist();
     })
-    .catch(() => { delay = 1500; })
+    .catch(() => {
+      delay = 1500;
+      if (loadedWorkspace === workspace) {
+        gaps.failedFlushes += 1;
+        persist();
+      }
+    })
     .finally(() => {
       inFlight = undefined;
       if (pending.length) schedule(delay);

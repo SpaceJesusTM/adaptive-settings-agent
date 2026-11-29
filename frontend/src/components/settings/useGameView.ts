@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import type { GameId, Proposal, ProposalItem } from "../../api/types";
 import { computeDisplayValues, useAppStore } from "../../store/useAppStore";
+import { sessionAdaptive } from "../../store/features";
 
 export interface StagedRef {
   proposal: Proposal;
@@ -14,7 +15,7 @@ export function useGameView(game: GameId) {
   const byId = useAppStore((s) => s.byId[game]);
   const byKey = useAppStore((s) => s.byKey[game]);
   const proposals = useAppStore((s) => s.proposals[game]);
-  const condition = useAppStore((s) => s.session?.condition);
+  const adaptive = useAppStore((s) => sessionAdaptive(s.session));
 
   const values = useMemo(() => computeDisplayValues(state, pending, byId, byKey), [state, pending, byId, byKey]);
   const staged = useMemo(() => {
@@ -35,7 +36,7 @@ export function useGameView(game: GameId) {
     byId: byId ?? {},
     byKey: byKey ?? {},
     staged,
-    adaptive: condition === "adaptive",
+    adaptive,
     hardware: state?.hardware,
   };
 }
