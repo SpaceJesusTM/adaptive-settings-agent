@@ -4,11 +4,12 @@ from dataclasses import replace
 
 import pytest
 
+from app.config import PROJECT_ROOT
 from app.domain.store import Change
 from .conftest import FakeChatModel, set_condition, value_of
 from .test_interpretation_exact import _apply, _turn
 
-PROTOCOL = json.loads(open("data/study/protocol_v1.json", encoding="utf-8").read())
+PROTOCOL = json.loads((PROJECT_ROOT / "data" / "study" / "protocol_v1.json").read_text(encoding="utf-8"))
 INSTRUCTIONS = {t["taskId"]: t["instruction"] for t in PROTOCOL["tasks"]}
 CS2 = {"cs2.game.radar_rotating": "0", "cs2.game.telemetry_ping": "0", "cs2.audio.master_volume": 0.8, "cs2.video.hud_edge_x": 1.0}
 VALORANT = {"val.general.rotate": "rotate", "val.video.network_rtt": "hide", "val.audio.overall_volume": 80,
