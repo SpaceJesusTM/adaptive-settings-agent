@@ -40,9 +40,9 @@ def comparison_draft(store, game: str, message: str) -> AssistantDraft | None:
     if ("fps" in text or "frame rate" in text) and ("refresh rate" in text or re.search(r"\b(?:hz|hertz)\b", text)):
         return AssistantDraft(
             intent="explain",
-            reply="FPS counts the frames the game renders each second. Refresh rate (Hz) counts how many times your display "
-                  "can update each second, so a 240 Hz monitor can show at most 240 FPS. Your actual FPS still depends on "
-                  "the scene, hardware and settings.",
+            reply="FPS is the number of frames the game renders per second. Refresh rate is how many times the display "
+                  "can update per second. The game can render faster than the display refreshes, depending on the scene, "
+                  "hardware and settings.",
         )
     if game == "cs2" and "ambient occlusion" in text and ("cast shadow" in text or "dynamic shadow" in text
                                                           or ("shadow" in text and "player" in text)):
