@@ -259,11 +259,15 @@ class WorkspaceManager:
         try:
             dependency, carried, history = self._dependency(study_id, task, rules, override)
         except Conflict as exc:
-            if exc.code == "dependency_missing":
-                workspace = Workspace(study_id, task_id=task_id, game=task["game"], condition=task["condition"])
-                with self.repo.connect(write=True) as conn:
-                    record_event(conn, workspace, event_type="dependency_missing", actor=actor, source="lifecycle",
-                                 payload=exc.details)
+            if exc.code != "dependency_missing":
+                raise
+            workspace = Workspace(study_id, task_id=task_id, game=task["game"], condition=task["condition"])
+            with self.repo.connect(write=True) as conn:
+                record_event(conn, workspace, event_type="dependency_missing", actor=actor, source="lifecycle",
+                             payload=exc.details)
+            if actor == "participant":
+                raise Conflict("This task is unavailable right now. Ask the experimenter for help.",
+                               code=exc.code, details={"status": "dependency_missing"}) from exc
             raise
         if override:
             dependency["requestedOverride"] = override

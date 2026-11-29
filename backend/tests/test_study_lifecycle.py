@@ -319,7 +319,11 @@ def test_reload_retry_timeout_and_missing_recovery(study_app, monkeypatch):
         a3 = ok(prepare(client, study, "A3"))
         start(client, a3)
         finish(client, a3)
-        assert prepare(client, study, "A4").json()["details"]["reason"] == "volume_change_unavailable"
+        blocked_recovery = prepare(client, study, "A4").json()
+        assert blocked_recovery["error"] == "dependency_missing"
+        assert blocked_recovery["message"] == "This task is unavailable right now. Ask the experimenter for help."
+        assert blocked_recovery["details"] == {"status": "dependency_missing"}
+        assert prepare(client, study, "A4", actor=EXP).json()["details"]["reason"] == "volume_change_unavailable"
         a4 = ok(prepare(client, study, "A4", {"reason": "Missing volume", "sourceAttemptOverride": "default"}, EXP))
         start(client, a4)
         finish(client, a4)
