@@ -14,6 +14,7 @@ import "./styles/base.css";
 import "./styles/valorant.css";
 import "./styles/cs2.css";
 import "./styles/adaptive.css";
+import "./styles/study.css";
 import { App } from "./App";
 
 createRoot(document.getElementById("root")!).render(

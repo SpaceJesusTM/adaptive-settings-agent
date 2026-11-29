@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import csv
 import io
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
@@ -30,8 +32,6 @@ def study_app(tmp_path, monkeypatch, fake_model_holder, settings):
     monkeypatch.setenv("CSC2524_DB_PATH", str(tmp_path / "study test" / "developer.db"))
     get_settings.cache_clear()
     try:
-        from dataclasses import replace
-
         config = replace(settings, db_path=get_settings().db_path, backup_dir=tmp_path / "backups")
         factory = lambda _settings: (fake_model_holder["model"], fake_model_holder["model"])
         app = create_app(build_services(config, model_factory=factory))
@@ -279,6 +279,11 @@ def test_a1_evidence_free_exploration_and_participant_isolation(api, study_app):
     assert manager.services(manager.workspace(b1["workspaceId"])).registry is manager.default.registry
     assert (manager.root / first["studyId"] / f"{b1['attemptId']}.db").is_file()
     assert (manager.root / second["studyId"] / "study-free.db").is_file()
+    start(api, b1)
+    finish(api, b1)
+    b2 = ok(prepare(api, first, "B2"))
+    assert export(api, first)["attemptDatabases"][b2["attemptId"]]["change_events"] == []
+    assert get_values(api, "valorant", workspace(b2, experimenter=True))[SENS]["value"] != 0.73
 
 
 def test_reload_retry_timeout_and_missing_recovery(study_app, monkeypatch):
@@ -343,18 +348,72 @@ def test_finish_cancels_model_and_late_draft_does_not_change_score(api, study_ap
     finish(api, a1)
     b1 = ok(prepare(api, study, "B1"))
     start(api, b1)
-    run = ok(api.post("/api/chat", headers=workspace(b1), json={"game": "cs2", "message": "Explain texture filtering."}))
     finish(api, b1)
-    assert ok(api.get(f"/api/chat/runs/{run['runId']}", headers=workspace(b1)))["status"] == "cancelled"
+    b2 = ok(prepare(api, study, "B2"))
+    start(api, b2)
+    run = ok(api.post("/api/chat", headers=workspace(b2), json={"game": "cs2", "message": "Explain texture filtering."}))
+    finish(api, b2)
+    assert ok(api.get(f"/api/chat/runs/{run['runId']}", headers=workspace(b2)))["status"] == "cancelled"
     manager = study_app.state.workspaces
-    services = manager.services(manager.workspace(b1["workspaceId"]))
+    services = manager.services(manager.workspace(b2["workspaceId"]))
     with closing(services.store.connect()) as conn:
-        finished = datetime.fromisoformat(manager.attempt(b1["attemptId"])["finished_at"])
-        late = (finished + timedelta(seconds=1)).isoformat(timespec="milliseconds")
+        late = manager.attempt(b2["attemptId"])["finished_at"]
         conn.execute("INSERT INTO proposals(id, game, source, status, created_at, updated_at) "
                      "VALUES ('late', 'cs2', 'ai', 'pending', ?, ?)", (late, late))
     data = export(api, study)
     assert any(e["type"] == "ai_run_cancelled_at_task_end" and e["correlation_id"] == run["runId"] for e in data["events"])
-    assert data["attemptDatabases"][b1["attemptId"]]["proposals"][0]["late_after_finish"]
-    assert detail(api, b1)["finalSnapshot"]["pendingDrafts"] == []
-    assert data["validation"]["reconstruction"][b1["attemptId"]]["matches"]
+    assert data["attemptDatabases"][b2["attemptId"]]["proposals"][0]["late_after_finish"]
+    assert detail(api, b2)["finalSnapshot"]["pendingDrafts"] == []
+    assert detail(api, b2)["score"]["finalPoints"] == 2
+    assert data["validation"]["reconstruction"][b2["attemptId"]]["matches"]
+
+
+def test_two_windows_share_start_and_finish_and_experimenter_can_use_history(api):
+    study = create(api)
+    attempt = ok(prepare(api, study, "A1"))
+    path = attempt_path(attempt)
+
+    def submit(action, window_id):
+        body = {"clientWindowId": window_id}
+        if action == "finish":
+            body["reason"] = "declared"
+        return ok(api.post(f"{path}/{action}", json=body))
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        started = list(pool.map(lambda window_id: submit("start", window_id), ["first", "second"]))
+        assert started[0]["startedAt"] == started[1]["startedAt"]
+        assert started[0]["deadlineAt"] == started[1]["deadlineAt"]
+        change = edit(api, attempt, "valorant", SENS, 0.82)
+        batch = change["batchId"]
+        headers = workspace(attempt, experimenter=True)
+        ok(api.post(f"/api/history/{batch}/undo", json={}, headers=headers))
+        ok(api.post(f"/api/history/{batch}/restage", headers=headers))
+        stopped = list(pool.map(lambda window_id: submit("finish", window_id), ["first", "second"]))
+        assert stopped[0]["finishedAt"] == stopped[1]["finishedAt"]
+
+    data = export(api, study)
+    assert [e["type"] for e in data["events"]].count("attempt_started") == 1
+    assert [e["type"] for e in data["events"]].count("attempt_finished") == 1
+    assert data["validation"]["reconstruction"][attempt["attemptId"]]["matches"]
+
+
+def test_audit_respects_chat_history_setting(settings, connected_ollama):
+    private = replace(settings, store_chat_history=False)
+    model = FakeChatModel(delay_s=5)
+    app = create_app(build_services(private, model_factory=lambda _: (model, model)))
+    with TestClient(app) as client:
+        study = create(client)
+        a1 = ok(prepare(client, study, "A1"))
+        start(client, a1)
+        finish(client, a1)
+        b1 = ok(prepare(client, study, "B1"))
+        start(client, b1)
+        prompt = "Private chat text that should not appear in the research export"
+        ok(client.post("/api/chat", headers=workspace(b1), json={"game": "cs2", "message": prompt}))
+        finish(client, b1)
+        response = client.get(f"{STUDIES}/{study['studyId']}/export", headers=EXP)
+        data = ok(response)
+        assert prompt not in response.text
+        assert data["attemptDatabases"][b1["attemptId"]]["chat_messages"] == []
+        chat_audit = [loads(row["payload_json"]) for row in data["events"] if row["source"] == "api"]
+        assert next(row["body"] for row in chat_audit if row["route"] == "/api/chat") == {"game": "cs2"}

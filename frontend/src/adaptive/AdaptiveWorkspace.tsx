@@ -1,4 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { trackStudyEvent } from "../study/events";
+import { detachedLink } from "../study/location";
+import { isActiveDiscoverCard } from "./discover";
+import { useDockResize } from "./DockResize";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { GameId, Proposal, ProposalItem } from "../api/types";
 import { SettingControl } from "../components/controls/Controls";
 import { availability } from "../lib/availability";
@@ -177,10 +181,12 @@ function ProposalBlock({ proposal }: { proposal: Proposal }) {
   }, [pending, byId]);
 
   const setGroupSelection = (items: ProposalItem[], on: boolean) => {
+    const ids = items.filter((item) => selectable.includes(item)).map((item) => item.id);
+    trackStudyEvent("proposal_item_selected", { itemIds: ids, selected: on }, { correlationId: proposal.id });
     setSelected((prev) => {
       const next = { ...prev };
       for (const it of items) {
-        if (!(it.locked || it.unavailableReason || it.stale)) next[it.id] = on;
+        if (ids.includes(it.id)) next[it.id] = on;
       }
       return next;
     });
@@ -188,6 +194,7 @@ function ProposalBlock({ proposal }: { proposal: Proposal }) {
 
   const handleApply = async (overridePendingVideo = false) => {
     if (!chosen.length) return;
+    trackStudyEvent("proposal_apply_clicked", { itemIds: chosen, overridePendingVideo }, { correlationId: proposal.id });
     if (cs2Clash.length > 0 && !overridePendingVideo) {
       setVideoConfirm(true);
       return;
@@ -198,7 +205,8 @@ function ProposalBlock({ proposal }: { proposal: Proposal }) {
     setBusy(false);
   };
 
-  const sourceBadge =
+  const discover = proposal.plan?.discoverCard;
+  const sourceBadge = discover ? "From Discover" :
     experimenterMode
       ? proposal.sourceLabel
       : proposal.source === "fallback"
@@ -224,7 +232,7 @@ function ProposalBlock({ proposal }: { proposal: Proposal }) {
             <button type="button" className="link" onClick={() => setGroupSelection(pending, false)}>
               Select none
             </button>
-            {proposal.plan ? (
+            {proposal.plan?.coverage ? (
               <>
                 <span aria-hidden>·</span>
                 <button type="button" className="link" aria-expanded={showPlanDetails} onClick={() => setShowPlanDetails((v) => !v)}>
@@ -233,7 +241,7 @@ function ProposalBlock({ proposal }: { proposal: Proposal }) {
               </>
             ) : null}
           </div>
-        ) : proposal.plan ? (
+        ) : proposal.plan?.coverage ? (
           <div className="tray-bulk">
             <button type="button" className="link" aria-expanded={showPlanDetails} onClick={() => setShowPlanDetails((v) => !v)}>
               {showPlanDetails ? "Hide plan summary" : "Plan summary"}
@@ -290,6 +298,7 @@ function ProposalBlock({ proposal }: { proposal: Proposal }) {
                 for (const item of selectable) {
                   if (item.confidence !== "low") next[item.id] = true;
                 }
+                trackStudyEvent("proposal_item_selected", { itemIds: Object.keys(next), method: "confidence_filter" }, { correlationId: proposal.id });
                 setSelected(next);
               }}
             >
@@ -299,7 +308,7 @@ function ProposalBlock({ proposal }: { proposal: Proposal }) {
         </div>
       ) : null}
 
-      {showPlanDetails && proposal.plan ? (
+      {showPlanDetails && proposal.plan?.coverage ? (
         <div className="tray-plan-summary">
           <p>{proposal.plan.reason}</p>
           <p className="muted">
@@ -352,7 +361,10 @@ function ProposalBlock({ proposal }: { proposal: Proposal }) {
               ) : null}
               <ul className="tray-items">
                 {sec.items.map((i) => (
-                  <ItemRow key={i.id} proposal={proposal} item={i} selected={Boolean(selected[i.id])} onSelect={(on) => setSelected((s) => ({ ...s, [i.id]: on }))} />
+                  <ItemRow key={i.id} proposal={proposal} item={i} selected={Boolean(selected[i.id])} onSelect={(on) => {
+                    trackStudyEvent("proposal_item_selected", { itemIds: [i.id], selected: on }, { settingId: i.settingId, correlationId: proposal.id });
+                    setSelected((s) => ({ ...s, [i.id]: on }));
+                  }} />
                 ))}
               </ul>
             </div>
@@ -492,6 +504,9 @@ function ProposalBlock({ proposal }: { proposal: Proposal }) {
         <button type="button" className="btn btn-primary" disabled={!chosen.length || busy} onClick={() => void handleApply(false)}>
           Apply selected changes ({chosen.length})
         </button>
+        {discover ? <button type="button" className="btn" disabled={busy} onClick={() => void reject(proposal, undefined, "unstage")}>
+          Return to Discover
+        </button> : null}
         <button type="button" className="btn" disabled={!chosen.length || busy} onClick={() => void reject(proposal, chosen, "Rejected selected")}>
           Reject selected
         </button>
@@ -677,12 +692,20 @@ export function AdaptiveWorkspace({
 
   const pending = proposals.filter((p) => p.status === "pending");
   const pendingCount = pending.reduce((n, p) => n + p.items.filter((i) => i.status === "pending").length, 0);
-  const discoverCount = (relevant?.items ?? []).filter((c) => c.state === "suggested" || c.state === "changed").length;
+  const discoverCount = (relevant?.items ?? []).filter((c) => isActiveDiscoverCard(c)).length;
   const unseenDiscoverCount = (relevant?.items ?? []).filter(
-    (c) => (c.state === "suggested" || c.state === "changed") && !seenDiscoverIds.includes(c.cardId || c.settingId),
+    (c) => (isActiveDiscoverCard(c)) && !seenDiscoverIds.includes(c.cardId || c.settingId),
   ).length;
   const isOpen = mode === "standalone" ? true : open;
-  const detachedUrl = `?view=workspace&game=${game}`;
+  const experimenter = useAppStore((s) => s.experimenterMode);
+  const detachedUrl = detachedLink(game, experimenter);
+  const { height, separator } = useDockResize(isOpen && mode === "docked");
+  const reviewVisible = isOpen && activeTab === "changes";
+  const wasReviewVisible = useRef(false);
+  useEffect(() => {
+    if (reviewVisible && !wasReviewVisible.current) trackStudyEvent("review_tray_opened", { game, mode, pendingCount });
+    wasReviewVisible.current = reviewVisible;
+  }, [reviewVisible, game, mode, pendingCount]);
 
   const popOut = () => {
     const ok = popOutWorkspace(game);
@@ -693,7 +716,9 @@ export function AdaptiveWorkspace({
     <section
       className={`tray aw-workspace ${mode === "standalone" ? "is-standalone" : ""} ${isOpen ? "is-open" : ""}`}
       aria-label="Adaptive Workspace"
+      style={isOpen && mode === "docked" ? { height } : undefined}
     >
+      {separator}
       <header className="aw-header">
         <div className="aw-tabs" role="tablist" aria-label="Workspace tabs">
           <button
@@ -745,7 +770,7 @@ export function AdaptiveWorkspace({
           {mode === "docked" ? (
             <>
               {popupBlocked ? (
-                <a className="btn btn-small" href={detachedUrl} target="_blank" rel="noopener noreferrer">
+                <a className="btn btn-small" href={detachedUrl} onClick={() => trackStudyEvent("workspace_popped_out", { game, method: "new_tab" })} target="_blank" rel="noopener noreferrer">
                   Open in new tab ↗
                 </a>
               ) : (

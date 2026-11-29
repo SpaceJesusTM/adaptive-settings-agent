@@ -55,11 +55,12 @@ def changes_between(conn, after, through):
     )]
 
 
-def capture(store, game, *, finish_at=None):
+def capture_final(store, game, finish_at):
     with closing(store.connect()) as conn:
         conn.execute("BEGIN")
         values = committed_values(conn, game)
         cursor = change_cursor(conn)
+        proposal_cursor = conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM proposals").fetchone()[0]
         drafts = [
             {"proposal": dict(row), "items": [dict(item) for item in conn.execute(
                 "SELECT * FROM proposal_items WHERE proposal_id = ? AND status = 'pending' ORDER BY position",
@@ -69,8 +70,8 @@ def capture(store, game, *, finish_at=None):
                 "SELECT * FROM proposals WHERE status = 'pending' AND game = ? AND created_at <= ? ORDER BY rowid",
                 (game, finish_at),
             )
-        ] if finish_at is not None else []
-    return values, cursor, drafts
+        ]
+    return values, cursor, proposal_cursor, drafts
 
 
 def copy_events(conn, events, session_id):

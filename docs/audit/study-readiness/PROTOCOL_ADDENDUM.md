@@ -1,0 +1,41 @@
+# GamePlan study protocol addendum v1
+
+Applies to the November 23 one-participant protocol and the November 29 implementation brief. Run VALORANT A1–A4 first, then CS2 B1–B4. This is a sequential formative comparison. Free Exploration is a separate sandbox for each study. Use a pseudonymous participant ID and obtain course or institutional permission and participant consent before a human session. The simulator uses a documented NVIDIA desktop/display profile with Reflex support.
+
+## Task flow
+
+| Task | Cap | Untimed setup and evidence |
+| --- | ---: | --- |
+| A1 · Personal setup | 420 s | Fresh VALORANT. Capture final committed values and participant manual history. |
+| A2 · Graphics for casual play | 300 s | Copy A1 final values and seed the eight graphics controls. |
+| A3 · Specific settings | 240 s | Copy A2 final values and standardize the four task controls. |
+| A4 · Volume recovery | 60 s | Copy A3 final values and only the Overall Volume events from A3. Recover manually in the participant view. |
+| B1 · Personal setup | 420 s | Fresh CS2 with A1 final VALORANT values and participant-attributed manual history from the selected A1 attempt. |
+| B2 · Graphics for competitive play | 300 s | Copy B1 final CS2 values and seed eight scored and seven unscored controls. |
+| B3 · Specific settings | 240 s | Copy B2 final values and standardize the four task controls. |
+| B4 · Volume recovery | 60 s | Copy B3 final values and only Master Volume events from B3. Record the participant's recovery method. |
+
+Use the task text from the v1 protocol on screen. The configuration starts from the default scenario and the server verifies committed fixture values before Start. Dependencies copy values from immutable final snapshots. Copied history has local IDs linked to original attempt, snapshot, batch and event IDs. All attempt and Free Exploration workspaces have separate databases. B1's transferred evidence is limited to A1 values and participant manual history. Ask A1 and B1 priorities and reasons outside the assistant after timing.
+
+A missing completed prerequisite or missing volume history returns `dependency_missing`. Resolve it with a completed retry or use an experimenter override. Enter a completed prerequisite attempt ID from this study to select a different source. Enter `default` explicitly to proceed with the documented default scenario and the current task's standard seeds. Record the reason for the override. A default recovery override has no reconstructed volume history and is unscored. A retry creates a new workspace and keeps the prior attempt's records.
+
+## Timing and condition delivery
+
+- Once instruction and controls are ready, Start opens the attempt and sets the server deadline. Prompt the participant to use Finish when they declare completion. The cap fixes the end time at the server deadline. A stop by the experimenter is recorded as abandoned. Notes and events retain their server timestamps and actor.
+- Primary elapsed time is wall-clock Start to Finish or cap. Task preparation, study navigation between tasks, instructions read before Start, questionnaires, interviews and post-task clarification occur outside that interval. Score A3 and B3 before recovery. Record technical interruptions separately and retain elapsed time.
+- Estimate AI wait separately using the exported interval union and events. Quiet intervals are derived from observed telemetry. Record directly observed AI-only waiting if it can be timed. The navigation probe has an independently administered 60-second cap.
+- In A, hide History, Undo, Restage/Review and adaptive surfaces in the participant view, including detached routes. In B, identify Chat and reviewable suggestions at block orientation. Let participants find Discover on their own during B1. If introduced afterward, mark the event `prompted_discovery`.
+- B3 deferred Video Apply and HUD Done retain their simulator semantics. Score committed values. Keep pending proposals and UI draft actions in the evidence. Keep the session target at 45–55 minutes, with 60 minutes maximum unless the participant voluntarily agrees.
+
+## Google Doc updates
+
+Bring the Pilot Tasks and Measures tab into line with v1 by making these edits.
+
+1. Add the study landing, per-attempt isolation, server Start/Finish, retry, cap and experimenter workflow.
+2. Add A4 and B4 to the task and measure lists. Explain the A3/B3 pre-recovery scoring boundary and transfer of volume-only history.
+3. Replace the baseline History exposure with the approved baseline participant gating. Keep the facilitator inspection and intervention workflow.
+4. Document the A1→B1 and within-game snapshot dependencies, source selection, missing evidence, and default override.
+5. Replace task caps and capture instructions with the v1 table and workspace export. Include elapsed wall time, derived AI timing, raw drafts, notes, and participant and attempt join IDs.
+6. Attach the task-indexed worksheet and align the session sequence with the pre/post, navigation probe, and interview schedule.
+
+Validated instrument wording comes from sections 6–8 of the November 23 protocol. [Pilot Tasks and Measures](https://docs.google.com/document/d/1sWsUEzCZHaNUqLwu4m25ar6WPB-jTkY_LmmgkaOIxpo/edit?tab=t.hbw4v1dr2h5o)

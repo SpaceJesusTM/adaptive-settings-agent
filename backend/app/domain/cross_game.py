@@ -387,12 +387,12 @@ def convert_hipfire_sensitivity(
             ],
         }
     if source_game == "valorant" and target_game == "cs2":
-        if not (0.05 <= num <= 5.0):
+        if not (0.01 <= num <= 10.0):
             return {
                 "convertible": False,
                 "sourceGame": source_game,
                 "targetGame": target_game,
-                "reason": f"VALORANT sensitivity {num:g} is outside the expected 0.05–5.0 range; please double-check your source value first.",
+                "reason": f"VALORANT sensitivity {num:g} is outside the simulator’s 0.01–10.0 range; please double-check your source value first.",
                 "assumptions": [],
                 "caveats": [],
             }
@@ -494,6 +494,10 @@ def compare_cross_game(
     }.items():
         if re.search(names, q):
             specific_topics.add(topic)
+    if re.search(r"\b(?:graphics|video)\b", q):
+        specific_topics.update({"frame_pacing_latency", "anti_aliasing", "visual_clarity"})
+    if re.search(r"\b(?:audio|sound)\b", q):
+        specific_topics.add("volume")
     relevant = [o for o in opportunities if not specific_topics or o["topic"] in specific_topics]
     transfer_fields = {
         "personalized": personalized,
@@ -635,6 +639,14 @@ def compare_cross_game(
                 conv["sourceNote"] = f"No current or confirmed sensitivity found for {src_name}."
 
             if tgt_settings:
+                setting = store.require_setting(tgt_game, tgt_settings[0]["settingId"])
+                if conv["convertible"]:
+                    try:
+                        normalize_value(setting, conv["convertedValue"], strict=True)
+                    except ValueError_:
+                        conv.update(convertible=False, reason=(
+                            f"The computed match ({conv['convertedValue']:g}) is outside the valid {tgt_name} slider values."
+                        ))
                 conv["currentTargetDisplay"] = tgt_settings[0]["currentDisplay"]
                 conv["targetSettingLabel"] = tgt_settings[0]["label"]
             item["sensitivityConversion"] = conv
@@ -714,7 +726,7 @@ TRANSFERS = (
     Transfer("mouse_sensitivity", "val.general.sensitivity_aim", "cs2.kbmouse.mouse_sensitivity",
              "comfort", 3.2, "Match physical hipfire turn distance as a starting point.", kind="sensitivity"),
     Transfer("push_to_talk", "val.controls.key_team_ptt", "cs2.kbmouse.key_mic", "communication", 2.5,
-             "Carry over the key used for team voice. CS2 uses it when Voice/Microphone Mode is Push to Use Mic.",
+             "Carry over the key used for team voice. CS2 uses it when Voice/Microphone Mode is Push To Talk.",
              kind="key"),
     Transfer("movement_and_use_keys", "val.controls.key_ping", "cs2.kbmouse.key_player_ping", "communication", 2.4,
              "Both controls place a player ping. Check the key against other bindings before applying.", kind="key"),
@@ -759,6 +771,17 @@ KEY_ALIASES = {
     "Enter": "ENTER", "Backspace": "BACKSPACE", "Home": "HOME", "End": "END",
     **{f"Num {i}": f"KP_{i}" for i in range(10)},
 }
+
+
+def transfer_source_problem(store: Store, conn: sqlite3.Connection, source: dict[str, Any]) -> Optional[str]:
+    obs = setting_observations(store, conn, source["game"], source["settingId"]).get(source["settingId"])
+    if (not obs or obs["revision"] != source["revision"] or obs["sourceKind"] != source["sourceKind"]
+            or not values_equal(obs["value"], source["value"])):
+        return f"The source {source['label']} changed. Refresh the transfer before applying."
+    fact_id = source.get("confirmedFactId")
+    if fact_id and not conn.execute("SELECT 1 FROM personal_setup_facts WHERE id=? AND active=1", (fact_id,)).fetchone():
+        return "The saved setup fact was removed. Refresh the transfer before applying."
+    return None
 
 
 def keybind_problem(store: Store, game: str, setting_id: str, value: Any, values: dict[str, Any]) -> Optional[str]:

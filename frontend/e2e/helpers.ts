@@ -11,7 +11,7 @@ export async function api<T = unknown>(page: Page, path: string, method = "GET",
 }
 
 export async function setup(page: Page, opts: { scenario?: string; condition?: "baseline" | "adaptive"; game?: "valorant" | "cs2"; aiMode?: "local" | "fallback" }) {
-  await page.goto("/");
+  await page.goto("/?mode=developer");
   await page.waitForSelector(".studybar");
   await api(page, "/api/admin/reset", "POST", { scenario: opts.scenario ?? "default", mode: "full" });
   await api(page, "/api/session", "PUT", {

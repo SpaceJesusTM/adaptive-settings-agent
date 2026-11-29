@@ -1,3 +1,4 @@
+import { trackStudyEvent } from "../../study/events";
 import { useEffect, useState } from "react";
 import type { Setting } from "../../api/types";
 import { availability } from "../../lib/availability";
@@ -10,6 +11,7 @@ const HIGHLIGHT_MS = 2800;
 
 export function SettingRow({ setting, view }: { setting: Setting; view: GameView }) {
   const { game } = view;
+  const experimenter = useAppStore((s) => s.experimenterMode);
   const highlight = useAppStore((s) => s.highlight);
   const changeSetting = useAppStore((s) => s.changeSetting);
   const togglePin = useAppStore((s) => s.togglePin);
@@ -56,11 +58,12 @@ export function SettingRow({ setting, view }: { setting: Setting; view: GameView
       ].join(" ")}
     >
       <div className="row-label">
-        <span id={labelId} className="row-label-text" title={tip}>
+        <span id={labelId} className="row-label-text" title={tip} onClick={() =>
+          trackStudyEvent("setting_inspected", { game, method: "label_click", value }, { settingId: setting.id })}>
           {setting.exactLabel}
           {setting.qualifier ? <span className="row-qualifier"> · {setting.qualifier}</span> : null}
         </span>
-        {lowConfidence ? (
+        {lowConfidence && experimenter ? (
           <span className="row-provenance" title={`${verificationLabel(setting.verificationStatus)}${setting.verificationNotes ? ` — ${setting.verificationNotes}` : ""}`}
             aria-label={verificationLabel(setting.verificationStatus)}>†</span>
         ) : null}
@@ -87,7 +90,10 @@ export function SettingRow({ setting, view }: { setting: Setting; view: GameView
               title={locked ? "Unlock (allow AI suggestions again)" : "Lock from AI changes"}
               onClick={() => void toggleLock(game, setting.id)}>{locked ? "🔒" : "🔓"}</button>
             <button type="button" className="tool" aria-label={`Ask the assistant about ${setting.exactLabel}`} title="Ask the assistant"
-              onClick={() => prefill(game, `What does ${setting.exactLabel} do, and would changing it help my goal?`)}>?</button>
+              onClick={() => {
+                trackStudyEvent("setting_inspected", { game, method: "ask_details", value }, { settingId: setting.id });
+                prefill(game, `What does ${setting.exactLabel} do, and would changing it help my goal?`);
+              }}>?</button>
           </span>
         ) : null}
       </div>

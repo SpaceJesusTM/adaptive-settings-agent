@@ -101,16 +101,19 @@ def derived_ai_timing(attempt, runs, events, exported_at):
     }
 
 
-def _workspace_tables(manager, workspace, finished_at):
+def _workspace_tables(manager, workspace, finished_at, proposal_cursor=None):
     services = manager.services(workspace)
     tables = {}
     with closing(services.store.connect()) as conn:
         conn.execute("BEGIN")
         for name in ALL_TABLES:
-            columns = "rowid AS change_rowid, *" if name == "change_events" else "*"
+            columns = {"change_events": "rowid AS change_rowid, *", "proposals": "rowid AS proposal_rowid, *"}.get(name, "*")
             tables[name] = [dict(r) for r in conn.execute(f"SELECT {columns} FROM {name} ORDER BY rowid")]
     for proposal in tables["proposals"]:
-        proposal["late_after_finish"] = bool(finished_at and proposal["created_at"] > finished_at)
+        proposal["late_after_finish"] = bool(finished_at and (
+            proposal["created_at"] > finished_at
+            or (proposal_cursor is not None and proposal["proposal_rowid"] > proposal_cursor)
+        ))
     if not services.settings.store_chat_history:
         tables["chat_messages"] = []
         for run in tables["agent_runs"]:
@@ -148,13 +151,17 @@ def export_study(manager, study_id):
         assessment["responses"] = loads(assessment.pop("responses_json"))
 
     attempt_views, dependencies, databases, validation = [], {}, {}, {}
+    proposal_cursors = {
+        event["attempt_id"]: loads(event["payload_json"]).get("proposalRowIdAtFinish")
+        for event in events if event["source"] == "lifecycle" and event["type"] == "attempt_finished"
+    }
     by_attempt = {}
     for snapshot in snapshots:
         by_attempt.setdefault(snapshot["attemptId"], {})[snapshot["phase"]] = snapshot
     for attempt in attempts:
         workspace = Workspace.from_attempt(attempt)
         attempt_id = workspace.id
-        tables = _workspace_tables(manager, workspace, attempt["finished_at"])
+        tables = _workspace_tables(manager, workspace, attempt["finished_at"], proposal_cursors.get(attempt_id))
         databases[attempt_id] = tables
         dependencies[attempt_id] = loads(attempt["dependency_json"])
         view = manager.attempt_view(attempt, experimenter=True)

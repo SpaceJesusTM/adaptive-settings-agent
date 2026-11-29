@@ -29,7 +29,10 @@ def sanitize(value, *, keep_chat=True, depth=0):
         return {
             key[:100]: sanitize(item, keep_chat=keep_chat, depth=depth + 1)
             for key, item in list(value.items())[:48]
-            if keep_chat or key.lower() not in {"message", "text", "chat", "reply", "goalexcerpt", "objectivetext"}
+            if keep_chat or key.lower() not in {
+                "message", "text", "chat", "reply", "goalexcerpt", "objectivetext", "why", "basedon",
+                "rationale", "tradeoff", "userprompt", "assistantreply",
+            }
         }
     if isinstance(value, list):
         return [sanitize(item, keep_chat=keep_chat, depth=depth + 1) for item in value[:60]]
@@ -165,7 +168,8 @@ class StudyAuditMiddleware:
             events = changes_between(conn, cursor, change_cursor(conn)) if request.method in MUTATING else []
             if not workspace.attempt_id:
                 session = services.store.session(conn)
-                game = summary.get("game") or body.get("game")
+                match = GAME_PATH.match(request.url.path)
+                game = match.group(1) if match else summary.get("game") or body.get("game")
                 workspace = replace(workspace, game=game if game in services.registry.games else session["selectedGame"],
                                     condition=session["condition"])
         single = events[0] if len(events) == 1 else None

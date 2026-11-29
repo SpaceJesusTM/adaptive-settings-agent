@@ -1,12 +1,21 @@
 import { useEffect, useState } from "react";
+import type { HistoryBatch } from "../../api/types";
 import { gameName, timeAgo } from "../../lib/format";
 import { useAppStore } from "../../store/useAppStore";
+
+function batchTitle(batch: HistoryBatch) {
+  const proposed = batch.originalProposalCount;
+  if (proposed === undefined) return batch.label;
+  const title = batch.label?.replace(/\s*\(\d+(?: changes| applied)?\)$/, "");
+  return `${title ? title + " · " : ""}${proposed} proposed · ${batch.appliedCount ?? batch.events.length} applied`;
+}
 
 export function HistoryDrawer() {
   const open = useAppStore((s) => s.historyOpen);
   const setOpen = useAppStore((s) => s.setHistoryOpen);
   const game = useAppStore((s) => s.session?.selectedGame);
   const adaptive = useAppStore((s) => s.session?.condition === "adaptive");
+  const experimenter = useAppStore((s) => s.experimenterMode);
   const history = useAppStore((s) => (game ? s.history[game] : undefined));
   const undo = useAppStore((s) => s.undo);
   const restageHistoryBatch = useAppStore((s) => s.restageHistoryBatch);
@@ -20,7 +29,7 @@ export function HistoryDrawer() {
     return () => window.removeEventListener("keydown", onKey);
   }, [open, setOpen]);
 
-  if (!open || !game) return null;
+  if (!open || !game || (!adaptive && !experimenter)) return null;
   return (
     <div className="drawer-scrim" onMouseDown={(e) => e.target === e.currentTarget && setOpen(false)}>
       <aside className="drawer" role="dialog" aria-label={`${gameName(game)} change history`}>
@@ -36,7 +45,7 @@ export function HistoryDrawer() {
           </button>
         </header>
         <ol className="history-list">
-          {(history ?? []).length === 0 ? <li className="history-empty">No changes yet in this game.</li> : null}
+          {(history ?? []).length === 0 ? <li className="history-empty">No history yet in this game.</li> : null}
           {(history ?? []).map((b) => {
             const prov = b.provenance;
             const hasRationale = Boolean(prov?.hasRecordedRationale);
@@ -52,7 +61,7 @@ export function HistoryDrawer() {
                   <time dateTime={b.createdAt} title={new Date(b.createdAt).toLocaleString()}>
                     {timeAgo(b.createdAt)}
                   </time>
-                  {b.undoneByBatchId ? (
+                  {b.entryType === "discover_inspection" ? null : b.undoneByBatchId ? (
                     <span className="badge badge-undone">Undone</span>
                   ) : b.superseded ? (
                     <span className="badge badge-superseded">Changed since</span>
@@ -65,7 +74,23 @@ export function HistoryDrawer() {
                   ) : null}
                 </div>
 
-                {b.label ? <div className="history-label">{b.label}</div> : null}
+                {batchTitle(b) ? <div className="history-label">{batchTitle(b)}</div> : null}
+
+                {b.discoverCard ? (
+                  <details className="history-review">
+                    <summary>{b.entryType === "discover_inspection" ? "Review / Revisit" : "Review original Discover card"}</summary>
+                    <p>{b.discoverCard.path}</p>
+                    <p>{b.entryType === "discover_inspection" ? "At inspection" : "When suggested"} · {b.discoverCard.inspectedDisplay ?? b.discoverCard.currentDisplay}</p>
+                    {b.entryType === "discover_inspection" ? <p>Current value · {b.discoverCard.liveDisplay ?? "Unavailable"}</p> : <p>Suggested value · {b.discoverCard.targetDisplay}</p>}
+                    <p>{b.discoverCard.why}</p>
+                    {b.discoverCard.whatItDoes ? <p>{b.discoverCard.whatItDoes}</p> : null}
+                    {b.discoverCard.basedOn?.length ? <ul>{b.discoverCard.basedOn.map((evidence) => <li key={evidence}>{evidence}</li>)}</ul> : null}
+                    {b.entryType === "discover_inspection" ? <button type="button" className="btn btn-small" onClick={() => {
+                      setOpen(false);
+                      requestFocusInMainWindow(game, b.discoverCard!.settingId, "history");
+                    }}>Show in settings</button> : null}
+                  </details>
+                ) : null}
 
                 {prov?.userRequest ? (
                   <p className="history-request">
@@ -73,7 +98,7 @@ export function HistoryDrawer() {
                   </p>
                 ) : hasRationale && prov?.planReason ? (
                   <p className="history-request">{prov.planReason}</p>
-                ) : (
+                ) : b.discoverCard ? null : (
                   <p className="history-missing-prov">
                     Manual edit — no assistant rationale was recorded.
                   </p>
@@ -127,7 +152,7 @@ export function HistoryDrawer() {
                   </div>
                 ) : null}
 
-                <div className="history-actions">
+                {b.entryType !== "discover_inspection" ? <div className="history-actions">
                   {b.undoable ? (
                     <button type="button" className="btn btn-small" onClick={() => void undo(b)}>
                       Undo
@@ -148,7 +173,7 @@ export function HistoryDrawer() {
                       Review &amp; restage
                     </button>
                   ) : null}
-                </div>
+                </div> : null}
               </li>
             );
           })}

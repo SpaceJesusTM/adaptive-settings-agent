@@ -1,3 +1,5 @@
+import { isActiveDiscoverCard } from "../../adaptive/discover";
+import { isStudyAttempt } from "../../study/location";
 import { useState } from "react";
 import type { GameId } from "../../api/types";
 import { gameName } from "../../lib/format";
@@ -79,7 +81,7 @@ export function StudyBar() {
     .filter((p) => p.status === "pending")
     .reduce((n, p) => n + p.items.filter((i) => i.status === "pending").length, 0);
   const unseenDiscoverCount = (relevantNow?.items ?? []).filter(
-    (c) => (c.state === "suggested" || c.state === "changed") && !seenDiscoverIds.includes(c.cardId || c.settingId),
+    (c) => isActiveDiscoverCard(c) && !seenDiscoverIds.includes(c.cardId || c.settingId),
   ).length;
 
   return (
@@ -96,15 +98,15 @@ export function StudyBar() {
         Simulated settings — no real changes to VALORANT or CS2
       </span>
 
-      <div className="sb-seg" role="group" aria-label="Game">
+      {!isStudyAttempt() ? <div className="sb-seg" role="group" aria-label="Game">
         {(["valorant", "cs2"] as GameId[]).map((g) => (
           <button key={g} type="button" aria-pressed={g === game} className={g === game ? "is-on" : ""} onClick={() => g !== game && void switchGame(g)}>
             {gameName(g)}
           </button>
         ))}
-      </div>
+      </div> : null}
 
-      {experimenterMode ? (
+      {experimenterMode && !isStudyAttempt() ? (
         <div className="sb-seg" role="group" aria-label="Study condition">
           <button
             type="button"
@@ -127,9 +129,9 @@ export function StudyBar() {
 
       <SearchBox game={game} />
 
-      <button type="button" className="sb-btn" onClick={() => setHistoryOpen(true)}>
+      {adaptive || experimenterMode ? <button type="button" className="sb-btn" onClick={() => setHistoryOpen(true)}>
         History
-      </button>
+      </button> : null}
 
       {adaptive ? (
         detachedWorkspaceActive ? (
@@ -176,7 +178,7 @@ export function StudyBar() {
         type="button"
         className={`sb-btn sb-btn-subtle ${experimenterMode ? "is-on" : ""}`}
         aria-pressed={experimenterMode}
-        title="Local study experimenter mode toggle (reveals A/B condition, scenarios, and diagnostics)"
+        title="Switch experimenter view"
         onClick={() => {
           const next = !experimenterMode;
           setExperimenterMode(next);

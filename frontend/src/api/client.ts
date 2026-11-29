@@ -1,3 +1,5 @@
+import { TAB_SENDER_ID } from "../lib/sync";
+import { workspaceId } from "../study/location";
 // Thin fetch wrapper. The browser only talks to the local backend (/api); Ollama is never called from here.
 import type {
   Catalog,
@@ -33,12 +35,30 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+let experimenter = () => false;
+export function setExperimenterHeader(getMode: () => boolean) {
+  experimenter = getMode;
+}
+
+export async function request<T>(
+  method: string, path: string, body?: unknown,
+  options?: { actor?: "participant" | "experimenter"; keepalive?: boolean },
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  const workspace = workspaceId();
+  if (workspace) {
+    headers["X-GamePlan-Workspace"] = workspace;
+    headers["X-GamePlan-Client-Window"] = TAB_SENDER_ID;
+  }
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const actor = options?.actor ?? (experimenter() ? "experimenter" : undefined);
+  if (actor) headers["X-GamePlan-Actor"] = actor;
   let res: Response;
   try {
     res = await fetch(path, {
       method,
-      headers: body === undefined ? undefined : { "Content-Type": "application/json" },
+      headers,
+      keepalive: options?.keepalive,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch (err) {
@@ -55,8 +75,15 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   if (!res.ok) {
     const d = (data && typeof data === "object" ? data : {}) as { error?: string; message?: string; details?: unknown; detail?: unknown };
-    const message = d.message ?? (Array.isArray(d.detail) ? "The request was not valid." : String(d.detail ?? res.statusText));
-    throw new ApiError(res.status, d.error ?? "http_error", message, d.details ?? d.detail);
+    const detail = d.detail && typeof d.detail === "object" && !Array.isArray(d.detail)
+      ? d.detail as { error?: string; code?: string; message?: string }
+      : undefined;
+    const code = d.error ?? detail?.error ?? detail?.code ?? (typeof d.detail === "string" ? d.detail : "http_error");
+    const ended = res.status === 409 && code === "attempt_not_active";
+    if (ended && workspace) window.dispatchEvent(new Event("study-attempt-ended"));
+    const message = ended ? "This task has finished. Your settings are locked."
+      : d.message ?? detail?.message ?? (Array.isArray(d.detail) ? "The request was not valid." : String(d.detail ?? res.statusText));
+    throw new ApiError(res.status, code, message, d.details ?? d.detail);
   }
   return data as T;
 }
@@ -174,6 +201,8 @@ export const api = {
   }) => request<{ id: string }>("POST", "/api/profile/personal-facts", body),
   removePersonalFact: (id: string) => request<{ ok: boolean }>("DELETE", `/api/profile/personal-facts/${id}`),
   clearSessionGoals: (game: GameId) => request<{ ok: boolean }>("DELETE", `/api/games/${game}/session-goals`),
+  stageDiscover: (game: GameId, cardId: string) =>
+    request<Proposal>("POST", `/api/games/${game}/relevant-now/stage`, { cardId }),
   scenarios: () => request<ScenarioInfo[]>("GET", "/api/admin/scenarios"),
   reset: (scenario: string, mode: "full" | "ai_only") =>
     request<{ scenario: string; mode: string; backup: string | null; session: Session }>("POST", "/api/admin/reset", { scenario, mode }),

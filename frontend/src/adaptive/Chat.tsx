@@ -1,3 +1,4 @@
+import { isStudyAttempt } from "../study/location";
 import { useEffect, useRef, useState } from "react";
 import type { ChatMessage, GameId, PreferenceSuggestion, ScopeOverride } from "../api/types";
 import { gameName } from "../lib/format";
@@ -115,7 +116,11 @@ function AssistantMessage({ game, msg }: { game: GameId; msg: ChatMessage }) {
   const [showFiltered, setShowFiltered] = useState(false);
   const [undoneMemoryIds, setUndoneMemoryIds] = useState<Record<string, boolean>>({});
 
+  const { route, modelCallCount, latencyMs } = res.provenance;
   const ai = res.provenance.source === "ai";
+  const participantStatus = route === "offline_rules" ? "Offline rules"
+    : route === "rules_fallback_after_model_error" ? "Basic suggestions · model unavailable"
+    : !route && res.provenance.source === "fallback" ? "Offline rules" : null;
   const linkedProposal = res.stagedProposalId ? proposals.find((p) => p.id === res.stagedProposalId) : undefined;
   const livePendingInProposal = linkedProposal
     ? linkedProposal.items.filter((i) => i.status === "pending").length
@@ -124,6 +129,12 @@ function AssistantMessage({ game, msg }: { game: GameId; msg: ChatMessage }) {
     .filter((p) => p.status === "pending")
     .reduce((n, p) => n + p.items.filter((i) => i.status === "pending").length, 0);
   const reviewCount = livePendingInProposal || (res.stagedCount ?? 0);
+  const comparisons = res.crossGameComparisons ?? [];
+  const compareTargets = new Set(comparisons.flatMap((comparison) => comparison.targetNavigateId ? [comparison.targetNavigateId] : []));
+  const focusedConversion = comparisons.length === 1 ? comparisons[0].sensitivityConversion : undefined;
+  const compactConversion = !experimenterMode && focusedConversion?.convertible &&
+    res.recommendations.every((item) => compareTargets.has(item.settingId)) &&
+    res.explanations.every((item) => compareTargets.has(item.settingId));
   const cov = res.plan?.coverage;
   const isStaged = reviewCount > 0 || Boolean(res.alreadyPendingCount) || Boolean(res.stagedProposalId);
 
@@ -134,7 +145,6 @@ function AssistantMessage({ game, msg }: { game: GameId; msg: ChatMessage }) {
           {ai ? (
             <>
               Local AI · <code>{res.provenance.model}</code>
-              {res.provenance.latencyMs ? ` · ${(res.provenance.latencyMs / 1000).toFixed(1)} s` : ""}
               {res.plan ? ` · scope=${res.plan.scope}` : ""}
             </>
           ) : (
@@ -143,24 +153,27 @@ function AssistantMessage({ game, msg }: { game: GameId; msg: ChatMessage }) {
               {res.provenance.fallbackReason ? ` · ${res.provenance.fallbackReason}` : ""}
             </>
           )}
+          {route ? <> · <code>{route}</code></> : null}
+          {modelCallCount !== undefined ? <> · {modelCallCount} model calls</> : null}
+          {latencyMs !== undefined ? <> · {(latencyMs / 1000).toFixed(1)} s</> : null}
         </div>
-      ) : !ai ? (
-        <div className="msg-prov is-fallback">Assistant offline — using basic suggestions (not AI)</div>
+      ) : participantStatus ? (
+        <div className="msg-prov is-fallback">{participantStatus}</div>
       ) : null}
 
-      <p className="msg-text">{res.reply}</p>
+      {!compactConversion ? <p className="msg-text">{res.reply}</p> : null}
 
-      {res.validationNotes.map((n) => (
+      {experimenterMode && res.validationNotes.map((n) => (
         <p key={n} className="msg-note" role="note">
           ⚠ {n}
         </p>
       ))}
-      {res.knownsAndUnknowns ? (
+      {res.knownsAndUnknowns && !compactConversion ? (
         <p className="msg-unknowns">
           <span>Note:</span> {res.knownsAndUnknowns}
         </p>
       ) : null}
-      {res.clarifyingQuestion ? <p className="msg-question">{res.clarifyingQuestion}</p> : null}
+      {res.clarifyingQuestion && !compactConversion ? <p className="msg-question">{res.clarifyingQuestion}</p> : null}
 
       {res.recommendations.length > 0 ? (
         <div className="msg-staged-banner" role="status">
@@ -305,121 +318,94 @@ function AssistantMessage({ game, msg }: { game: GameId; msg: ChatMessage }) {
         </div>
       ) : null}
 
-      {res.crossGameComparisons?.length ? (
+      {comparisons.length ? (
         <div className="cg-list" aria-label="Cross-game comparisons">
-          {res.crossGameComparisons.map((c) => (
-            <div key={c.id} className="cg-card">
-              <div className="cg-head">
-                <strong>{c.topic}</strong>
-                {c.sourceGame && c.targetGame ? (
-                  <span className="chip cg-dir-chip">
-                    {c.sourceGame.toUpperCase()} → {c.targetGame.toUpperCase()}
-                  </span>
-                ) : null}
-                <span className="chip">{c.relationshipLabel}</span>
-              </div>
-              {c.sourceEvidenceLabel ? (
-                <p className="cg-source-ev">
-                  <strong>Source value used:</strong> {c.sourceEvidenceLabel}
-                </p>
-              ) : null}
-              {c.discrepancyNote ? (
-                <p className="cg-discrepancy" role="alert">
-                  <strong>Value mismatch noticed:</strong> {c.discrepancyNote}
-                </p>
-              ) : null}
-              <p className="cg-summary">{c.summary}</p>
-              <div className="cg-cols">
-                {c.valorantSettings.length ? (
-                  <div className="cg-col">
-                    <span className="layer-label">VALORANT</span>
-                    <ul>
-                      {c.valorantSettings.map((s) => (
-                        <li key={s.settingId}>
-                          {s.label}: <strong>{s.currentDisplay}</strong>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
-                {c.cs2Settings.length ? (
-                  <div className="cg-col">
-                    <span className="layer-label">CS2</span>
-                    <ul>
-                      {c.cs2Settings.map((s) => (
-                        <li key={s.settingId}>
-                          {s.label}: <strong>{s.currentDisplay}</strong>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
-              </div>
-              {c.sensitivityConversion ? (
-                <div className="cg-sens-note">
-                  {c.sensitivityConversion.convertible ? (
-                    <>
-                      <strong>360° hipfire estimate:</strong> {c.sensitivityConversion.formula}
-                      <ul>
-                        {c.sensitivityConversion.caveats.map((cv) => (
-                          <li key={cv}>{cv}</li>
-                        ))}
-                      </ul>
-                    </>
-                  ) : (
-                    <span>{c.sensitivityConversion.reason}</span>
-                  )}
+          {comparisons.map((c) => {
+            const conversion = c.sensitivityConversion;
+            const targetGame = c.targetNavigateGame ?? game;
+            const targetSettings = targetGame === "cs2" ? c.cs2Settings : c.valorantSettings;
+            const current = targetSettings.find((setting) => setting.settingId === c.targetNavigateId);
+            const canNavigate = !isStudyAttempt() || targetGame === game;
+            const source = conversion?.sourceGame ?? c.sourceGame;
+            const target = conversion?.targetGame ?? c.targetGame;
+            const legacy = conversion as (typeof conversion & { valorantSens?: number; cs2Sens?: number }) | undefined;
+            const from = conversion?.sourceValue ?? legacy?.valorantSens;
+            const to = conversion?.convertedValue ?? legacy?.cs2Sens;
+            return (
+              <div key={c.id} className="cg-card">
+                <div className="cg-head">
+                  <strong>{c.topic}</strong>
+                  {c.sourceGame && c.targetGame ? (
+                    <span className="chip cg-dir-chip">{c.sourceGame.toUpperCase()} → {c.targetGame.toUpperCase()}</span>
+                  ) : null}
+                  {experimenterMode ? <span className="chip">{c.relationshipLabel}</span> : null}
                 </div>
-              ) : null}
-              <p className="cg-diff">{c.differences}</p>
-              <p className="cg-safety">{c.safetyNote}</p>
-              {c.targetNavigateId ? (
-                <button
-                  type="button"
-                  className="btn btn-small"
-                  onClick={() => void navigateCrossGame(c.targetNavigateGame ?? game, c.targetNavigateId!)}
-                >
-                  {c.targetNavigateGame && c.targetNavigateGame !== game
-                    ? `Show in ${gameName(c.targetNavigateGame)} settings`
-                    : "Show in settings"}
-                </button>
-              ) : null}
-            </div>
-          ))}
+                {conversion?.convertible ? (
+                  <p>
+                    <strong>{source ? gameName(source) : "VALORANT"} {from} → {target ? gameName(target) : gameName(targetGame)} {to}</strong>
+                    {current ? <> · Current {current.currentDisplay}</> : null}
+                    <br />Hipfire estimate at the same mouse DPI and default yaw scaling. {isStaged ? "Review the suggested value in Changes." : "Try the estimate in Mouse Sensitivity."}
+                  </p>
+                ) : (
+                  <>
+                    {c.sourceEvidenceLabel ? <p className="cg-source-ev">Source value used · {c.sourceEvidenceLabel}</p> : null}
+                    {!res.reply.includes(c.summary) ? <p className="cg-summary">{c.summary}</p> : null}
+                    {conversion?.reason && !res.reply.includes(conversion.reason) ? <p>{conversion.reason}</p> : null}
+                  </>
+                )}
+                {c.discrepancyNote ? <p className="cg-discrepancy" role="note">{c.discrepancyNote}</p> : null}
+                <details>
+                  <summary>{conversion ? "How the conversion works" : "Differences and trade-offs"}</summary>
+                  {conversion?.convertible ? (
+                    <div className="cg-sens-note">
+                      <p>{conversion.formula}</p>
+                      <ul>
+                        {[...(conversion.assumptions ?? []), ...(conversion.caveats ?? [])].map((line) => <li key={line}>{line}</li>)}
+                      </ul>
+                    </div>
+                  ) : (
+                    <>
+                      {c.differences !== res.knownsAndUnknowns ? <p className="cg-diff">{c.differences}</p> : null}
+                      {!res.reply.includes(c.safetyNote) ? <p className="cg-safety">{c.safetyNote}</p> : null}
+                      <ul>{[...c.valorantSettings, ...c.cs2Settings].map((setting) => (
+                        <li key={setting.settingId}>{setting.game ? `${gameName(setting.game)} · ` : ""}{setting.label} · {setting.currentDisplay}</li>
+                      ))}</ul>
+                    </>
+                  )}
+                </details>
+                {c.targetNavigateId && canNavigate ? (
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    onClick={() => void navigateCrossGame(targetGame, c.targetNavigateId!)}
+                  >
+                    {targetGame !== game ? `Show in ${gameName(targetGame)} settings` : "Show in settings"}
+                  </button>
+                ) : null}
+              </div>
+            );
+          })}
         </div>
       ) : null}
 
-      {res.explanations.map((e) => (
-        <div key={e.settingId} className="explain-card">
-          <div className="rec-title">
-            <strong>{e.label}</strong>
-            <span className="rec-path">{e.path}</span>
-          </div>
-          <div className="layer">
-            <span className="layer-label">
-              What it does {experimenterMode ? <small>(catalogue{e.verificationStatus === "verified-game-files" ? ": Valve tooltip" : ""})</small> : null}
-            </span>
-            <p>{e.catalogDescription}</p>
-          </div>
-          {e.explanation && e.explanation !== e.catalogDescription ? (
-            <div className="layer">
-              <span className="layer-label">Why it matters</span>
-              <p>{e.explanation}</p>
-            </div>
+      {res.explanations.filter((entry) => !compareTargets.has(entry.settingId)).map((entry) => (
+        <div key={entry.settingId} className="explain-card">
+          <details>
+            <summary>{entry.label} · Explanation</summary>
+            <p>{entry.catalogDescription}</p>
+            {entry.explanation && entry.explanation !== entry.catalogDescription && !res.reply.includes(entry.explanation) ? <p>{entry.explanation}</p> : null}
+            {entry.tradeoffs && !res.reply.includes(entry.tradeoffs) ? <p>{entry.tradeoffs}</p> : null}
+            {experimenterMode ? <small>{entry.verificationStatus} · {entry.path}</small> : null}
+          </details>
+          {res.navigateTo?.settingId !== entry.settingId ? (
+            <button type="button" className="btn btn-small" onClick={() => requestFocus(game, entry.settingId)}>
+              Show in settings
+            </button>
           ) : null}
-          {e.tradeoffs ? (
-            <div className="layer">
-              <span className="layer-label">Trade-offs</span>
-              <p>{e.tradeoffs}</p>
-            </div>
-          ) : null}
-          <button type="button" className="btn btn-small" onClick={() => requestFocus(game, e.settingId)}>
-            Show in settings
-          </button>
         </div>
       ))}
 
-      {res.navigateTo ? (
+      {res.navigateTo && !compareTargets.has(res.navigateTo.settingId) ? (
         <button type="button" className="btn btn-small" onClick={() => requestFocus(game, res.navigateTo!.settingId)}>
           Show {res.navigateTo.label} ({res.navigateTo.path})
         </button>
@@ -622,7 +608,7 @@ export function Chat({ game }: { game: GameId }) {
               Send
             </button>
           )}
-          {thread.length ? (
+          {thread.length && !isStudyAttempt() ? (
             <button type="button" className="btn btn-ghost btn-small" disabled={Boolean(run)} onClick={() => void clear(game)}>
               Clear chat
             </button>

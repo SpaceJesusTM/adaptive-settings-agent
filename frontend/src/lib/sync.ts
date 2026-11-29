@@ -1,3 +1,4 @@
+import { workspaceId } from "../study/location";
 import type { GameId } from "../api/types";
 
 export type SyncInput =
@@ -9,13 +10,16 @@ export type SyncInput =
   | { type: "workspace_closed" }
   | { type: "workspace_ping" }
   | { type: "workspace_focus_request" }
-  | { type: "workspace_recall" };
+  | { type: "workspace_recall" }
+  | { type: "study_attempt_finished"; attemptId: string };
 
-export type SyncMessage = SyncInput & { senderId: string; ts: number };
+export type SyncMessage = SyncInput & { senderId: string; ts: number; messageSeq?: number };
 
-const CHANNEL_NAME = "csc2524-workspace-sync";
-const STORAGE_KEY = "csc2524.sync.event";
-const LEASE_KEY = "csc2524.detached.lease";
+const scope = workspaceId();
+const suffix = scope ? `.${scope}` : "";
+const CHANNEL_NAME = `csc2524-workspace-sync${suffix}`;
+const STORAGE_KEY = `csc2524.sync.event${suffix}`;
+const LEASE_KEY = `csc2524.detached.lease${suffix}`;
 export const DETACHED_TTL_MS = 5000;
 
 export const TAB_SENDER_ID =
@@ -73,8 +77,10 @@ export function isDetachedLeaseAlive(): boolean {
   }
 }
 
+let messageSeq = 0;
+
 export function broadcastSync(msg: SyncInput): void {
-  const payload = { ...msg, senderId: TAB_SENDER_ID, ts: Date.now() } as SyncMessage;
+  const payload = { ...msg, senderId: TAB_SENDER_ID, ts: Date.now(), messageSeq: ++messageSeq } as SyncMessage;
   const ch = getChannel();
   if (ch) {
     try {
@@ -94,10 +100,15 @@ export function broadcastSync(msg: SyncInput): void {
 
 export function subscribeSync(onMessage: (msg: SyncMessage) => void, onFocus?: () => void): () => void {
   const ch = getChannel();
+  const lastBySender = new Map<string, number>();
   const handle = (raw: unknown) => {
     if (!raw || typeof raw !== "object") return;
     const msg = raw as SyncMessage;
     if (msg.senderId === TAB_SENDER_ID) return;
+    if (msg.messageSeq !== undefined) {
+      if ((lastBySender.get(msg.senderId) ?? 0) >= msg.messageSeq) return;
+      lastBySender.set(msg.senderId, msg.messageSeq);
+    }
     onMessage(msg);
   };
   const onBc = (e: MessageEvent) => handle(e.data);

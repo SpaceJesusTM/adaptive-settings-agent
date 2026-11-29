@@ -335,7 +335,10 @@ def transfer_plan(ctx: ToolContext, data: dict[str, Any], query: str) -> tuple[l
     explicit_stage = re.search(r"\b(?:stage|queue|prepare)\b", q, flags=re.I) or (
         not advisory and re.search(r"\b(?:transfer|match|carry over|set|bind|configure)\b", q, flags=re.I)
     )
-    return eligible, bool(not avoid_stage and (data["broadTransfer"] or explicit_stage))
+    broad_setup = data["broadTransfer"] and not re.match(
+        r"^(?:compare|explain|show|where|why|what (?:is|are|were|was))\b", q, re.I
+    )
+    return eligible, bool(not avoid_stage and (broad_setup or explicit_stage))
 
 
 def transfer_response(data: dict[str, Any], selected: list[dict[str, Any]]) -> str:

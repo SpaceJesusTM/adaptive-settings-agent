@@ -1,3 +1,4 @@
+import { trackStudyEvent } from "../../study/events";
 import { useEffect, useState } from "react";
 import type { GameView } from "../../components/settings/useGameView";
 import { rowDomId } from "../../lib/format";
@@ -31,6 +32,7 @@ export function HudEdgeEditor({ view }: { view: GameView }) {
   const padY = `${((1 - y) * 50).toFixed(2)}%`;
 
   const saveDone = async () => {
+    trackStudyEvent("hud_done_clicked", { game: "cs2", x, y });
     setBusy(true);
     await applyHudEdge(Number(x.toFixed(2)), Number(y.toFixed(2)));
     setBusy(false);
@@ -82,7 +84,7 @@ export function HudEdgeEditor({ view }: { view: GameView }) {
             min: 0.5,
             max: 1.0,
             val: x,
-            setVal: setX,
+            setVal: (value: number) => { setX(value); trackStudyEvent("hud_draft_changed", { game: "cs2", value }, { settingId: "cs2.video.hud_edge_x" }); },
           },
           {
             setting: settingY,
@@ -91,7 +93,7 @@ export function HudEdgeEditor({ view }: { view: GameView }) {
             min: 0.8,
             max: 1.0,
             val: y,
-            setVal: setY,
+            setVal: (value: number) => { setY(value); trackStudyEvent("hud_draft_changed", { game: "cs2", value }, { settingId: "cs2.video.hud_edge_y" }); },
           },
         ].map((ctrl) => {
           const pinned = view.adaptive && view.state?.pins.includes(ctrl.id);
@@ -107,7 +109,8 @@ export function HudEdgeEditor({ view }: { view: GameView }) {
               className={`setting-row cs2-hud-row ${isHl ? "is-highlighted" : ""} ${locked ? "is-locked" : ""}`}
             >
               <div className="row-label">
-                <span className="row-label-text" id={`lbl-${rowDomId(ctrl.id)}`}>
+                <span className="row-label-text" id={`lbl-${rowDomId(ctrl.id)}`} onClick={() =>
+                  trackStudyEvent("setting_inspected", { game: "cs2", method: "label_click", value: ctrl.val }, { settingId: ctrl.id })}>
                   {ctrl.setting?.exactLabel ?? ctrl.label}
                 </span>
                 {view.adaptive ? (

@@ -195,6 +195,10 @@ export interface HistoryProvenance {
 }
 
 export interface HistoryBatch {
+  entryType?: "change_batch" | "discover_inspection";
+  discoverCard?: RelevantCard;
+  appliedCount?: number;
+  originalProposalCount?: number;
   batchId: string;
   game: GameId;
   source: string;
@@ -380,7 +384,7 @@ export interface Proposal {
   generatedGoalDimensions?: string[];
   freshnessStatus?: "consistent" | "outdated_goal" | "historical_preference" | "technically_stale";
   freshnessWarning?: string | null;
-  plan?: PlanMetadata | null;
+  plan?: (PlanMetadata & { discoverCard?: RelevantCard }) | null;
   items: ProposalItem[];
 }
 
@@ -441,7 +445,13 @@ export interface PreferenceSuggestion {
   game: GameId;
 }
 
-export interface Provenance {
+export interface RunRouteProvenance {
+  route?: "model_first" | "rules_fast_path" | "rules_fallback_after_model_error" | "offline_rules" | `${string}_model`;
+  modelCallCount?: number;
+  latencyMs?: number;
+}
+
+export interface Provenance extends RunRouteProvenance {
   source: "ai" | "fallback" | "rules";
   model: string | null;
   modelTag?: string | null;
@@ -553,7 +563,7 @@ export interface RunStatus {
   error?: string | null;
   latencyMs?: number | null;
   toolCalls?: { tool: string; by: string; ok: boolean; ms?: number; args?: unknown; error?: string | null }[];
-  validation?: { filtered: unknown[]; notes: string[]; modelCalls: unknown[] };
+  validation?: RunRouteProvenance & { filtered: unknown[]; notes: string[]; modelCalls: unknown[] };
   model?: string | null;
   mode?: string;
   condition?: string | null;
@@ -565,7 +575,8 @@ export interface RunStatus {
 export interface RelevantCard {
   cardId: string;
   kind?: "change" | "inspect";
-  triggerGroup?: "onboarding" | "context_event" | "followup" | "goal_or_preference";
+  triggerGroup?: "onboarding" | "context_event" | "followup" | "goal_or_preference" | "cross_game";
+  canStage?: boolean;
   triggerLabel?: string;
   checkId?: string;
   ruleId?: string;
@@ -590,9 +601,10 @@ export interface RelevantCard {
   tradeoff: string | null;
   sourceURL: string;
   verificationStatus: string;
-  state: "suggested" | "staged" | "applied" | "checked" | "no_longer_relevant" | "dismissed" | "locked" | "changed" | "stale";
+  state: "suggested" | "staged" | "applied" | "checked" | "no_longer_relevant" | "dismissed" | "rejected" | "locked" | "changed" | "stale";
   liveValue?: Value;
   liveDisplay?: string;
+  inspectedDisplay?: string;
   dismissReason?: string | null;
 }
 

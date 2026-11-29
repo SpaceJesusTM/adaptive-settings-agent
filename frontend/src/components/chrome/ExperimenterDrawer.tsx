@@ -1,3 +1,5 @@
+import { isStudyAttempt, workspaceId } from "../../study/location";
+import { StudyControls } from "../../study/StudyControls";
 import { useState } from "react";
 import { api } from "../../api/client";
 import { gameName } from "../../lib/format";
@@ -44,7 +46,11 @@ export function ExperimenterDrawer({ onClose }: { onClose: () => void }) {
         </div>
       </div>
 
-      <fieldset>
+      <StudyControls
+        studyId={new URLSearchParams(window.location.search).get("study") ?? workspaceId()?.match(/^free:(.+)$/)?.[1]}
+        attemptId={isStudyAttempt() ? workspaceId() ?? undefined : undefined}
+      />
+      {!isStudyAttempt() ? <fieldset>
         <legend>Scenario (synthetic demo state)</legend>
         <select value={scenario} onChange={(e) => setScenario(e.target.value)} aria-label="Scenario">
           {scenarios.map((sc) => (
@@ -82,7 +88,7 @@ export function ExperimenterDrawer({ onClose }: { onClose: () => void }) {
             </button>
           </div>
         )}
-      </fieldset>
+      </fieldset> : null}
 
       {adaptive ? (
         <>

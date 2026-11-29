@@ -14,7 +14,7 @@ from ..domain.scenarios import load_scenario
 from ..domain.store import DEFAULT_HARDWARE
 from ..services import Services, build_services
 from . import repository
-from .fixtures import (MANUAL_SOURCES, RECOVERY_SOURCES, capture, changes_between, initialize,
+from .fixtures import (MANUAL_SOURCES, RECOVERY_SOURCES, capture_final, changes_between, initialize,
                        load_definitions)
 from .repository import StudyRepository, record_event, stamp, unpack_snapshot
 from .scoring import score_attempt
@@ -256,7 +256,15 @@ class WorkspaceManager:
                 and loads(current["dependency_json"]).get("requestedOverride") == override):
             return current
 
-        dependency, carried, history = self._dependency(study_id, task, rules, override)
+        try:
+            dependency, carried, history = self._dependency(study_id, task, rules, override)
+        except Conflict as exc:
+            if exc.code == "dependency_missing":
+                workspace = Workspace(study_id, task_id=task_id, game=task["game"], condition=task["condition"])
+                with self.repo.connect(write=True) as conn:
+                    record_event(conn, workspace, event_type="dependency_missing", actor=actor, source="lifecycle",
+                                 payload=exc.details)
+            raise
         if override:
             dependency["requestedOverride"] = override
         workspace = Workspace(study_id, new_id("attempt"), task_id, task["game"], task["condition"])
@@ -326,7 +334,7 @@ class WorkspaceManager:
             status, at = "completed", now
 
         services = self.services(workspace)
-        values, cursor, drafts = capture(services.store, workspace.game, finish_at=at)
+        values, cursor, proposal_cursor, drafts = capture_final(services.store, workspace.game, at)
         initial = self.repo.snapshots(workspace.id)["initial"]
         with closing(services.store.connect()) as conn:
             changes = changes_between(conn, initial["changeRowId"], cursor)
@@ -346,7 +354,8 @@ class WorkspaceManager:
             conn.execute("INSERT INTO scores VALUES (?,?,?)", (workspace.id, self.rubric["version"], dumps(score)))
             record_event(conn, workspace, event_type="attempt_finished", actor=actor, source="lifecycle",
                          client_window_id=client_window_id,
-                         payload={"status": status, "reason": reason, "finishedAt": at, "finalSnapshotId": final_id})
+                         payload={"status": status, "reason": reason, "finishedAt": at, "finalSnapshotId": final_id,
+                                  "proposalRowIdAtFinish": proposal_cursor})
 
         for run in runs:
             run_id = run["id"]

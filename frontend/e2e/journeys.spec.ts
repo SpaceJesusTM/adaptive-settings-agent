@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { api, askAssistant, openExperimenter, openTab, row, rowOrder, setup, value } from "./helpers";
 
 test.describe("A. Browse and change manually", () => {
-  test("baseline: change a VALORANT setting, see history, undo, survive reload", async ({ page }) => {
+  test("baseline: manual edits survive reload and experimenter can inspect history", async ({ page }) => {
     await setup(page, { condition: "baseline" });
     await expect(page.locator(".assistant")).toHaveCount(0);
     await expect(page.locator(".row-tools")).toHaveCount(0);
@@ -16,6 +16,9 @@ test.describe("A. Browse and change manually", () => {
     await openTab(page, "Video", "Graphics Quality");
     await expect(row(page, "val.video.bloom").getByRole("radio", { name: "Off" })).toHaveAttribute("aria-checked", "true");
 
+    // Approved D7 change: participant baseline hides History and Undo; experimenter diagnostics still use the same history.
+    await expect(page.getByRole("button", { name: "History" })).toHaveCount(0);
+    await openExperimenter(page);
     await page.getByRole("button", { name: "History" }).click();
     const item = page.locator(".history-item").first();
     await expect(item).toContainText("Manual change");
@@ -94,7 +97,7 @@ test.describe("B/D. Auto-staging, Adaptive Workspace, Pinned direct edits & Comp
     await askAssistant(page, "I'm getting frame drops in VALORANT and want smoother competitive play. What should I change?");
 
     const msg = page.locator(".msg-assistant").last();
-    await expect(msg.locator(".msg-prov")).toContainText("Assistant offline");
+    await expect(msg.locator(".msg-prov")).toHaveText("Offline rules");
     await expect(msg.locator(".msg-staged-banner")).toContainText("ready to review — nothing has been applied");
 
     // Invariant: auto-stage does not modify actual stored values
@@ -404,16 +407,31 @@ test.describe("Final HCI Pass journeys: History provenance, Aligned review, My P
     await expect(rn.getByRole("button", { name: "Mark checked" }).first()).toBeVisible();
 
     // Mark the first inspect card checked and confirm completion persists across game switch
-    const firstCard = rn.locator(".rec-card").first();
+    const onboarding = rn.locator(".rn-group").filter({ hasText: "Getting started in CS2" });
+    const remainingChecks = await onboarding.locator(".rec-card").count() - 1;
+    const firstCard = onboarding.locator(".rec-card").first();
+    const cardName = await firstCard.getAttribute("aria-label");
+    const checkedLabel = await firstCard.locator(".rec-title strong").textContent();
     await firstCard.getByRole("button", { name: "Mark checked" }).click();
-    await expect(firstCard.locator(".state-badge")).toHaveText("Checked");
+    // Completed Discover checks move to History and leave the active list.
+    await expect(rn.getByRole("article", { name: cardName! })).toHaveCount(0);
     await expect(rn.locator(".rn-count")).toHaveText("3");
+    await page.getByRole("button", { name: "History", exact: true }).click();
+    const checkedHistory = page.locator(".history-item").filter({ hasText: checkedLabel! }).first();
+    await expect(checkedHistory).toContainText("Checked in Discover");
+    await checkedHistory.getByText("Review / Revisit").click();
+    await expect(checkedHistory.getByText(/At inspection/)).toBeVisible();
+    await expect(checkedHistory.getByText(/Current value/)).toBeVisible();
+    await expect(checkedHistory.getByRole("button", { name: /Undo|restage/i })).toHaveCount(0);
+    await page.getByRole("button", { name: "Close history" }).click();
 
     await page.getByRole("group", { name: "Game" }).getByRole("button", { name: "VALORANT" }).click();
     await page.getByRole("group", { name: "Game" }).getByRole("button", { name: "CS2" }).click();
     await page.getByRole("tab", { name: /^Discover/ }).click();
-    await expect(rn.locator(".rec-card").first().locator(".state-badge")).toHaveText("Checked");
-    await expect(rn.locator(".rn-count")).toHaveText("3");
+    await expect(rn.getByRole("article", { name: cardName! })).toHaveCount(0);
+    // Switching games can produce additional cross-game suggestions. The remaining onboarding checks persist.
+    await expect(onboarding.locator(".rec-card")).toHaveCount(remainingChecks);
+    await expect(rn.locator(".rn-count")).toHaveText(String(await rn.locator(".rec-card").count()));
 
     // Mark remaining onboarding cards checked -> Revisit first-time checks appears
     const markBtns = rn.getByRole("button", { name: "Mark checked" });
@@ -528,4 +546,131 @@ test.describe("Autonomy, Adaptivity & Coherence Pass journeys", () => {
     await expect(detached.locator(".rn")).toContainText("NVIDIA Reflex Low Latency", { timeout: 10_000 });
     await detached.close();
   });
+});
+
+test("structured study prepares, resumes and finishes an isolated attempt with UI events", async ({ page, request }) => {
+  const errors: string[] = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+  const experimenter = { "X-GamePlan-Actor": "experimenter" };
+  await page.goto("/");
+  await page.getByRole("button", { name: "Experimenter", exact: true }).click();
+  const admin = page.getByRole("region", { name: "Participant study" });
+  await admin.getByLabel("Participant ID").fill("E2E-P01");
+  await admin.getByRole("button", { name: "Create participant" }).click();
+  const openParticipant = admin.getByRole("link", { name: "Open participant tasks" });
+  await expect(openParticipant).toBeVisible();
+  const studyId = new URL((await openParticipant.getAttribute("href"))!, page.url()).searchParams.get("study")!;
+  await openParticipant.click();
+  await expect(page.getByRole("button", { name: "Experimenter", exact: true })).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".study-task-list li")).toHaveCount(8);
+  await page.getByRole("button", { name: "Prepare" }).click();
+  await expect(page.getByRole("heading", { name: "Personal setup", level: 1 })).toBeVisible();
+  const preparedUrl = new URL(page.url());
+  const attemptId = preparedUrl.searchParams.get("attempt")!;
+  expect(attemptId).toBeTruthy();
+  const currentAttempt = async () => (await request.get(`/api/study/attempts/${attemptId}`)).json();
+  expect((await currentAttempt()).status).toBe("prepared");
+  await expect(page.locator(".game-surface")).toHaveCount(0);
+  await page.getByRole("button", { name: "Start task" }).click();
+  await expect(page.getByRole("region", { name: "Current task" })).toBeVisible();
+  const started = await currentAttempt();
+  expect(started.status).toBe("in_progress");
+  await page.reload();
+  await expect(page.getByRole("region", { name: "Current task" })).toBeVisible();
+  expect((await currentAttempt()).startedAt).toBe(started.startedAt);
+  await expect(page.getByRole("button", { name: "History" })).toHaveCount(0);
+  await openTab(page, "General");
+  await openTab(page, "Video", "Graphics Quality");
+  const bloom = row(page, "val.video.bloom");
+  await bloom.getByText("Bloom", { exact: true }).click();
+  const setting = await request.get("/api/games/valorant/state", { headers: { "X-GamePlan-Workspace": attemptId } });
+  const initial = (await setting.json()).values["val.video.bloom"].value;
+  await bloom.getByRole("radio", { name: initial === "on" ? "Off" : "On" }).click();
+  await expect(page.locator(".toast").last()).toContainText("Bloom");
+  await page.getByRole("button", { name: "I'm done" }).click();
+  expect((await currentAttempt()).status).toBe("in_progress");
+  await page.getByRole("button", { name: "Confirm finish" }).click();
+  await expect(page.getByRole("heading", { name: "Task finished" })).toBeVisible();
+  expect((await currentAttempt()).status).toBe("completed");
+  await expect.poll(async () => {
+    const exported = await request.get(`/api/study/studies/${studyId}/export`, { headers: experimenter });
+    const data = await exported.json();
+    return data.events.filter((event: { type: string }) => event.type === "setting_inspected").length;
+  }).toBe(1);
+  await page.getByRole("link", { name: "Back to study tasks" }).click();
+  await expect(page.getByText("1 of 8 tasks finished")).toBeVisible();
+  await page.getByRole("link", { name: "Open Free Exploration" }).click();
+  await expect(page.locator(".game-surface")).toBeVisible();
+  expect(new URL(page.url()).searchParams.get("workspace")).toBe(`free:${studyId}`);
+  const studyFree = await request.get("/api/games/valorant/state", { headers: { "X-GamePlan-Workspace": `free:${studyId}` } });
+  expect((await studyFree.json()).values["val.video.bloom"].value).toBe(initial);
+  expect(errors).toEqual([]);
+});
+
+test("docked workspace drag preserves settings, scrolls inside the workspace and restores height", async ({ page }) => {
+  await page.setViewportSize({ width: 1120, height: 720 });
+  await setup(page, { condition: "adaptive" });
+  await page.getByRole("tab", { name: /^Changes/ }).click();
+  const separator = page.getByRole("separator", { name: "Resize workspace" });
+  const old = Number(await separator.getAttribute("aria-valuenow"));
+  const handle = await separator.boundingBox();
+  expect(handle).toBeTruthy();
+  await page.mouse.move(handle!.x + handle!.width / 2, handle!.y + 4);
+  await page.mouse.down();
+  await page.mouse.move(handle!.x + handle!.width / 2, handle!.y - 67, { steps: 6 });
+  await page.mouse.up();
+  const height = Number(await separator.getAttribute("aria-valuenow"));
+  expect(height).toBeGreaterThan(old);
+  await page.getByRole("tab", { name: /^Pinned/ }).click();
+  await page.getByRole("tab", { name: /^Discover/ }).click();
+  expect(await page.getByRole("tabpanel", { name: "Workspace discover" }).evaluate((panel) => getComputedStyle(panel).overflowY)).toBe("auto");
+  const settings = await page.locator(".game-surface").boundingBox();
+  expect(settings!.height).toBeGreaterThan(240);
+  await page.getByRole("button", { name: "Collapse Workspace" }).click();
+  await page.getByRole("button", { name: "Expand Workspace" }).click();
+  await expect(separator).toHaveAttribute("aria-valuenow", String(height));
+});
+
+test("detached study workspace uses the attempt header and locks when the main window finishes", async ({ page, request }) => {
+  const actor = { "X-GamePlan-Actor": "experimenter" };
+  const study = await (await request.post("/api/study/studies", {
+    headers: actor, data: { participantId: "E2E-DETACH" },
+  })).json();
+  const prepare = async (taskId: string) => {
+    const response = await request.post(`/api/study/studies/${study.studyId}/tasks/${taskId}/attempts`, { headers: actor });
+    expect(response.ok()).toBe(true);
+    return response.json();
+  };
+  const source = await prepare("A1");
+  const start = await request.post(`/api/study/attempts/${source.attemptId}/start`, {
+    headers: actor, data: { clientWindowId: "e2e-fixture" },
+  });
+  expect(start.ok()).toBe(true);
+  const finish = await request.post(`/api/study/attempts/${source.attemptId}/finish`, {
+    headers: actor, data: { reason: "declared", clientWindowId: "e2e-fixture" },
+  });
+  expect(finish.ok()).toBe(true);
+  const attempt = await prepare("B1");
+  await page.goto(`/?study=${study.studyId}&attempt=${attempt.attemptId}`);
+  await page.getByRole("button", { name: "Start task" }).click();
+  const popupPromise = page.waitForEvent("popup");
+  await page.getByRole("button", { name: /Pop out/ }).click();
+  const popup = await popupPromise;
+  await expect(popup.locator(".standalone-shell")).toBeVisible();
+  expect(new URL(popup.url()).searchParams.get("attempt")).toBe(attempt.attemptId);
+  await expect(page.locator(".assistant")).toHaveCount(0);
+  const historyResponse = popup.waitForResponse((response) => response.url().includes("/api/games/cs2/history"));
+  await popup.getByRole("button", { name: "History", exact: true }).click();
+  const timeline = await historyResponse;
+  expect(timeline.ok()).toBe(true);
+  expect(timeline.request().headers()["x-gameplan-workspace"]).toBe(attempt.attemptId);
+  await page.getByRole("button", { name: "I'm done" }).click();
+  await page.getByRole("button", { name: "Confirm finish" }).click();
+  await expect(page.getByRole("heading", { name: "Task finished" })).toBeVisible();
+  await expect(popup.getByRole("heading", { name: "Task finished" })).toBeVisible();
+  await expect(popup.getByRole("tab", { name: "Chat" })).toHaveCount(0);
+  await popup.close();
 });

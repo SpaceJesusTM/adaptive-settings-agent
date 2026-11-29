@@ -1,3 +1,4 @@
+import { trackStudyEvent } from "../../study/events";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../../api/client";
 import type { GameId, SearchHit } from "../../api/types";
@@ -19,6 +20,7 @@ export function SearchBox({ game }: { game: GameId }) {
     }
     const t = window.setTimeout(async () => {
       try {
+        trackStudyEvent("search_submitted", { game, query: q.trim() });
         setHits(await api.search(game, q.trim()));
         setActive(0);
       } catch {
@@ -37,6 +39,7 @@ export function SearchBox({ game }: { game: GameId }) {
   }, []);
 
   const choose = (hit: SearchHit) => {
+    trackStudyEvent("search_result_chosen", { game, query: q.trim(), path: hit.path }, { settingId: hit.settingId });
     goToSetting(game, hit.settingId, "search");
     setOpen(false);
     setQ("");

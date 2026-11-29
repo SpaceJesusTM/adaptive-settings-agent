@@ -1,3 +1,5 @@
+import { trackStudyEvent } from "../study/events";
+import { isActiveDiscoverCard } from "./discover";
 import { useEffect, useState } from "react";
 import type { GameId } from "../api/types";
 import { gameName, timeAgo } from "../lib/format";
@@ -309,11 +311,13 @@ export function TracePanel() {
               <span>
                 {gameName(t.game)} · {t.condition}
               </span>
-              <span>{t.latencyMs ? `${(t.latencyMs / 1000).toFixed(1)} s` : ""}</span>
+              <span>{t.latencyMs != null ? `${(t.latencyMs / 1000).toFixed(1)} s` : t.validation?.latencyMs != null ? `${(t.validation.latencyMs / 1000).toFixed(1)} s` : ""}</span>
             </div>
             <div className="trace-goal">“{t.goalExcerpt}”</div>
             <div className="trace-meta">
-              <span>source: {t.mode}</span>
+              <span>Source · {t.mode}</span>
+              {t.validation?.route ? <span>Route · <code>{t.validation.route}</code></span> : null}
+              {t.validation?.modelCallCount !== undefined ? <span>Model calls · {t.validation.modelCallCount}</span> : null}
               {t.model ? (
                 <span>
                   model: <code>{t.model}</code>
@@ -346,15 +350,19 @@ export function AssistantPanel({ game }: { game: GameId }) {
     if (!experimenterMode && tab === "trace") setTab("main");
   }, [experimenterMode, tab]);
 
+  const navigateAssistant = (destination: typeof tab) => {
+    if (destination !== tab) trackStudyEvent("assistant_tab_navigated", { game, tab: destination === "main" ? "chat" : destination, mode: "docked" });
+    setTab(destination);
+  };
   const pendingCount = proposals
     .filter((p) => p.status === "pending")
     .reduce((n, p) => n + p.items.filter((i) => i.status === "pending").length, 0);
   const unseenDiscoverCount = (relevantNow?.items ?? []).filter(
-    (c) => (c.state === "suggested" || c.state === "changed") && !seenDiscoverIds.includes(c.cardId || c.settingId),
+    (c) => isActiveDiscoverCard(c) && !seenDiscoverIds.includes(c.cardId || c.settingId),
   ).length;
 
   return (
-    <aside className="assistant" aria-label="Assistant (adaptive condition)">
+    <aside className="assistant" aria-label="Assistant">
       <header className="assistant-head">
         <div className="assistant-head-row">
           <div>
@@ -376,14 +384,14 @@ export function AssistantPanel({ game }: { game: GameId }) {
         {experimenterMode ? <ModelStatusPill /> : null}
       </header>
       <nav className="assistant-tabs" role="tablist" aria-label="Assistant views">
-        <button type="button" role="tab" aria-selected={tab === "main"} className={tab === "main" ? "is-on" : ""} onClick={() => setTab("main")}>
+        <button type="button" role="tab" aria-selected={tab === "main"} className={tab === "main" ? "is-on" : ""} onClick={() => navigateAssistant("main")}>
           Chat
         </button>
-        <button type="button" role="tab" aria-selected={tab === "prefs"} className={tab === "prefs" ? "is-on" : ""} onClick={() => setTab("prefs")}>
+        <button type="button" role="tab" aria-selected={tab === "prefs"} className={tab === "prefs" ? "is-on" : ""} onClick={() => navigateAssistant("prefs")}>
           My Priorities
         </button>
         {experimenterMode ? (
-          <button type="button" role="tab" aria-selected={tab === "trace"} className={tab === "trace" ? "is-on" : ""} onClick={() => setTab("trace")}>
+          <button type="button" role="tab" aria-selected={tab === "trace"} className={tab === "trace" ? "is-on" : ""} onClick={() => navigateAssistant("trace")}>
             Trace
           </button>
         ) : null}
@@ -396,11 +404,11 @@ export function AssistantPanel({ game }: { game: GameId }) {
         <div className="assistant-scroll">
           <PreferencesPanel game={game} />
         </div>
-      ) : (
+      ) : experimenterMode ? (
         <div className="assistant-scroll">
           <TracePanel />
         </div>
-      )}
+      ) : null}
     </aside>
   );
 }

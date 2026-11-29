@@ -29,7 +29,7 @@ export default defineConfig({
     command: `node node_modules/vite/bin/vite.js build --logLevel warn && "${python}" -m uvicorn app.main:app --app-dir ../backend --host 127.0.0.1 --port ${PORT}`,
     url: `http://127.0.0.1:${PORT}/api/health`,
     env: {
-      CSC2524_DB_PATH: "data/local/e2e.db",
+      CSC2524_DB_PATH: process.env.E2E_DB_PATH ?? "data/local/e2e.db",
       BACKEND_PORT: PORT,
       ...(process.env.REAL_AI === "1" ? {} : { OLLAMA_MODEL: "" }),
     },

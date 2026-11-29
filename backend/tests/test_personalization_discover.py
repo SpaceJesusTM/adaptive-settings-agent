@@ -141,3 +141,24 @@ def test_history_count_and_original_title_for_partial_apply(services, client):
     assert batch["label"] == "Comprehensive setup (1 applied)"
     assert batch["provenance"]["proposalTitle"] == "Comprehensive setup (2 changes)"
     assert batch["appliedCount"] == 1 and batch["originalProposalCount"] == 2
+
+
+def test_discover_transfer_source_staleness_and_public_proposal_guard(services, client):
+    set_condition(services, "adaptive", selectedGame=GAME)
+    sid = "val.general.sensitivity_aim"
+    record(services.store, "valorant", [(sid, .4)])
+    card = card_for(client.get(DISCOVER), SENS)
+    unauthorized = client.post("/api/proposals", json={
+        "game": GAME, "source": "rules", "title": "Unverified transfer",
+        "items": [{"settingId": SENS, "proposedValue": 1.27}],
+        "plan": {"transfers": {SENS: {"source": card["transferEvidence"]}}},
+    })
+    assert unauthorized.status_code == 422
+    assert unauthorized.json()["error"] == "not_proposable"
+    proposal = stage(client, card)
+    record(services.store, "valorant", [(sid, .5)])
+    refreshed = client.get(f"/api/proposals/{proposal['id']}").json()
+    assert "source" in refreshed["items"][0]["unavailableReason"]
+    apply = client.post(f"/api/proposals/{proposal['id']}/apply", json={"itemIds": [proposal["items"][0]["id"]]})
+    assert apply.status_code == 409
+    assert value_of(services, GAME, SENS)["value"] == 1.25

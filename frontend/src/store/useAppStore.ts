@@ -1,5 +1,6 @@
+import { isActiveDiscoverCard } from "../adaptive/discover";
 import { create } from "zustand";
-import { ApiError, api } from "../api/client";
+import { ApiError, api, setExperimenterHeader } from "../api/client";
 import type {
   AppliedMemoryUpdate,
   Catalog,
@@ -27,6 +28,8 @@ import type {
 } from "../api/types";
 import { derivePreset } from "../lib/availability";
 import { displayValue, rowDomId, sameValue } from "../lib/format";
+import { detachedLink, isStudyAttempt, workspaceId } from "../study/location";
+import { configureStudyEvents, studyWorkspaceActive, trackStudyEvent } from "../study/events";
 import { broadcastSync, clearDetachedLease, isDetachedLeaseAlive, subscribeSync } from "../lib/sync";
 
 export const GAMES: GameId[] = ["valorant", "cs2"];
@@ -223,6 +226,8 @@ function defaultNav(catalog: Catalog): NavState {
   return { tabId: tab.id, subtabId: sub.id };
 }
 
+let initializing = false;
+
 export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
   fatal: null,
@@ -268,9 +273,16 @@ export const useAppStore = create<AppState>((set, get) => ({
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 
   setExperimenterMode: (on) => {
-    set({ experimenterMode: on });
+    set((state) => ({ experimenterMode: on, historyOpen: state.historyOpen && (on || state.session?.condition === "adaptive") }));
     try {
-      if (typeof window !== "undefined") window.sessionStorage.setItem("csc2524.experimenter", on ? "1" : "0");
+      if (typeof window !== "undefined") {
+        window.sessionStorage.setItem("csc2524.experimenter", on ? "1" : "0");
+        const url = new URL(window.location.href);
+        if (url.searchParams.has("experimenter")) {
+          url.searchParams.set("experimenter", on ? "1" : "0");
+          window.history.replaceState(null, "", url);
+        }
+      }
     } catch {
       // ignore storage failure
     }
@@ -278,29 +290,40 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setScopeOverride: (scopeOverride) => set({ scopeOverride }),
 
-  setWorkspaceOpen: (open) => set({ workspaceOpen: open, trayOpen: open }),
-  setWorkspaceTab: (workspaceTab) => set({ workspaceTab }),
-  openWorkspace: (tab = "changes") => set({ workspaceOpen: true, trayOpen: true, workspaceTab: tab }),
-  setTrayOpen: (open) => set({ workspaceOpen: open, trayOpen: open }),
+  setWorkspaceOpen: (open) => {
+    if (open !== get().workspaceOpen) trackStudyEvent(open ? "workspace_opened" : "workspace_hidden", { tab: get().workspaceTab });
+    set({ workspaceOpen: open, trayOpen: open });
+  },
+  setWorkspaceTab: (workspaceTab) => {
+    if (workspaceTab !== get().workspaceTab) trackStudyEvent("workspace_tab_navigated", { tab: workspaceTab });
+    set({ workspaceTab });
+  },
+  openWorkspace: (tab = "changes") => {
+    get().setWorkspaceTab(tab);
+    get().setWorkspaceOpen(true);
+  },
+  setTrayOpen: (open) => get().setWorkspaceOpen(open),
 
   init: async () => {
+    if (get().ready || initializing) return;
+    initializing = true;
     try {
       const [session, scenarios, contextTypes] = await Promise.all([api.session(), api.scenarios(), api.contextEventTypes()]);
       const params = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
       const paramGame = params?.get("game");
-      const activeGame: GameId = paramGame === "cs2" || paramGame === "valorant" ? paramGame : session.selectedGame;
+      const activeGame: GameId = !isStudyAttempt() && (paramGame === "cs2" || paramGame === "valorant") ? paramGame : session.selectedGame;
       syncWorkspaceUrlGame(activeGame);
       set({ session: activeGame !== session.selectedGame ? { ...session, selectedGame: activeGame } : session, scenarios, contextTypes });
-      await Promise.all(GAMES.map((g) => get().loadGame(g)));
-      void get().loadCrosshairProfiles();
+      await Promise.all((isStudyAttempt() ? [activeGame] : GAMES).map((g) => get().loadGame(g)));
+      if (!isStudyAttempt() || activeGame === "valorant") void get().loadCrosshairProfiles();
       set({ ready: true });
       void get().refreshModelStatus();
-      if (session.condition === "adaptive") {
+      if (session.condition === "adaptive" && !isStudyAttempt()) {
         await get().refreshAdaptive(activeGame);
       }
       if (!syncUnsubscribe && typeof window !== "undefined") {
         const isSelfDetached = new URLSearchParams(window.location.search).get("view") === "workspace";
-        if (!isSelfDetached && isDetachedLeaseAlive()) {
+        if (!isSelfDetached && session.condition === "adaptive" && isDetachedLeaseAlive()) {
           set({ detachedWorkspaceActive: true });
           broadcastSync({ type: "workspace_ping" });
         }
@@ -327,7 +350,10 @@ export const useAppStore = create<AppState>((set, get) => ({
           (msg) => {
             if (msg.type === "state_changed") {
               void api.session().then((fresh) => {
-                set({ session: fresh });
+                set((state) => ({
+                  session: fresh,
+                  historyOpen: state.historyOpen && (fresh.condition === "adaptive" || state.experimenterMode),
+                }));
                 syncWorkspaceUrlGame(fresh.selectedGame);
                 const targets = fresh.selectedGame && fresh.selectedGame !== msg.game
                   ? [msg.game, fresh.selectedGame]
@@ -382,6 +408,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
     } catch (err) {
       set({ fatal: errText(err) });
+    } finally {
+      initializing = false;
     }
   },
 
@@ -410,7 +438,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   refreshAdaptive: async (game) => {
     const session = get().session;
-    if (!session || session.condition !== "adaptive") return;
+    if (!session || session.condition !== "adaptive" || !studyWorkspaceActive()) return;
     const [proposals, chat, profile] = await Promise.all([
       api.proposals(game, "pending"),
       api.thread(game),
@@ -428,13 +456,19 @@ export const useAppStore = create<AppState>((set, get) => ({
           // fall back to current rn if auto-sync fails
         }
       }
-      const preserveStable = anyCardOpen && existingRn && existingRn.items.length > 0;
+      const preserveStable = anyCardOpen && rn.updateAvailable && existingRn && existingRn.items.length > 0;
+      const live = new Map(rn.items.map((item) => [item.cardId, item]));
+      const stableItems = existingRn?.items.flatMap((previous) => {
+        const fresh = live.get(previous.cardId);
+        return fresh ? [{ ...previous, state: fresh.state, liveDisplay: fresh.liveDisplay, liveValue: fresh.liveValue }] : [];
+      }) ?? [];
       set((s) => ({
         relevantNow: {
           ...s.relevantNow,
           [game]: preserveStable
             ? {
                 ...existingRn,
+                items: stableItems,
                 updateAvailable: true,
                 onboardingStatus: rn.onboardingStatus,
                 canRevisitOnboarding: rn.canRevisitOnboarding,
@@ -534,6 +568,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   switchGame: async (game) => {
+    if (isStudyAttempt()) return;
+    trackStudyEvent("menu_navigated", { game, previousGame: get().session?.selectedGame });
     const session = await api.updateSession({ selectedGame: game });
     syncWorkspaceUrlGame(game);
     set({ session, highlight: null });
@@ -545,8 +581,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   setCondition: async (condition) => {
+    if (isStudyAttempt()) return;
     const session = await api.updateSession({ condition });
-    set({ session, highlight: null, workspaceOpen: false, trayOpen: false });
+    set({ session, highlight: null, workspaceOpen: false, trayOpen: false, historyOpen: false });
     await get().refreshState(session.selectedGame);
     await get().refreshAdaptive(session.selectedGame);
     broadcastSync({ type: "state_changed", game: session.selectedGame });
@@ -570,17 +607,23 @@ export const useAppStore = create<AppState>((set, get) => ({
   navigate: (game, tabId, subtabId) => {
     const catalog = get().catalogs[game];
     if (!catalog) return;
+    const previous = get().nav[game];
     if (game === "cs2" && tabId === "promoted") {
+      if (previous.tabId !== tabId) trackStudyEvent("menu_navigated", { game, tabId, subtabId: tabId, previous });
       set((s) => ({ nav: { ...s.nav, cs2: { tabId: "promoted", subtabId: "promoted" } } }));
       return;
     }
     const tab = catalog.menu.find((t) => t.id === tabId);
     if (!tab) return;
     const sub = subtabId ?? (tab.subtabs.find((s) => s.simulated) ?? tab.subtabs[0]).id;
+    if (previous.tabId !== tabId || previous.subtabId !== sub) {
+      trackStudyEvent("menu_navigated", { game, tabId, subtabId: sub, previous });
+    }
     set((s) => ({ nav: { ...s.nav, [game]: { tabId, subtabId: sub } } }));
   },
 
   goToSetting: (game, settingId, reason) => {
+    if (isStudyAttempt() && get().session?.selectedGame !== game) return;
     const setting = get().byId[game]?.[settingId];
     if (!setting) return;
     const catalog = get().catalogs[game]!;
@@ -601,10 +644,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   requestFocusInMainWindow: (game, settingId, reason = "assistant") => {
-    broadcastSync({ type: "navigate_setting", game, settingId });
+    if (isStudyAttempt() && get().session?.selectedGame !== game) return;
+    trackStudyEvent("show_in_settings", { game, reason }, { settingId });
     const isDetached =
       typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "workspace";
     if (isDetached) {
+      broadcastSync({ type: "navigate_setting", game, settingId });
       try {
         window.opener?.focus?.();
       } catch {
@@ -646,6 +691,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (sameValue(state.values[id]?.value, v)) delete pending[id];
         else pending[id] = v;
       }
+      trackStudyEvent("video_draft_changed", { game, value, updates, pending }, { settingId });
       set((s) => ({ pendingVideo: { ...s.pendingVideo, [game]: pending } }));
       return;
     }
@@ -653,7 +699,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const batch = await api.changeSetting(game, settingId, value, state.values[settingId]?.revision);
       if (!batch.noop) {
         const ev = batch.events[0];
-        get().toast("success", `${setting.exactLabel}: ${ev?.oldDisplay ?? ""} → ${ev?.newDisplay ?? displayValue(setting, value)} (saved, undoable)`);
+        get().toast("success", `${setting.exactLabel}: ${ev?.oldDisplay ?? ""} → ${ev?.newDisplay ?? displayValue(setting, value)} (saved)`);
       }
       broadcastSync({ type: "state_changed", game });
     } catch (err) {
@@ -748,6 +794,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   applyPendingVideo: async (game) => {
+    trackStudyEvent("video_apply_clicked", { game, settingIds: Object.keys(get().pendingVideo[game] ?? {}) });
     const pending = get().pendingVideo[game] ?? {};
     const state = get().states[game];
     if (!state || Object.keys(pending).length === 0) return;
@@ -764,20 +811,29 @@ export const useAppStore = create<AppState>((set, get) => ({
     await get().refreshAdaptive(game);
   },
 
-  discardPendingVideo: (game) => set((s) => ({ pendingVideo: { ...s.pendingVideo, [game]: {} } })),
+  discardPendingVideo: (game) => {
+    trackStudyEvent("video_discard_clicked", { game, settingIds: Object.keys(get().pendingVideo[game] ?? {}) });
+    set((s) => ({ pendingVideo: { ...s.pendingVideo, [game]: {} } }));
+  },
 
   setHistoryOpen: (open) => {
+    if (open && get().session?.condition !== "adaptive" && !get().experimenterMode) return;
     set({ historyOpen: open });
     const game = get().session?.selectedGame;
     if (open && game) void get().loadHistory(game);
   },
 
   loadHistory: async (game) => {
-    const history = await api.history(game);
-    set((s) => ({ history: { ...s.history, [game]: history } }));
+    try {
+      const history = await api.history(game);
+      set((s) => ({ history: { ...s.history, [game]: history } }));
+    } catch (err) {
+      if (get().historyOpen) get().toast("error", errText(err));
+    }
   },
 
   undo: async (batch) => {
+    if (get().session?.condition !== "adaptive" && !get().experimenterMode) return;
     try {
       await api.undo(batch.batchId);
       get().toast("success", `Undid: ${batch.label ?? batch.sourceLabel}`);
@@ -792,6 +848,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   undoById: async (game, batchId) => {
+    if (get().session?.condition !== "adaptive" && !get().experimenterMode) return;
     try {
       await api.undo(batchId);
       get().toast("success", "Undid change.");
@@ -806,11 +863,13 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   restageHistoryBatch: async (batch) => {
+    if (get().session?.condition !== "adaptive" && !get().experimenterMode) return;
     try {
       const res = await api.restageHistory(batch.batchId);
       await get().refreshAdaptive(batch.game);
       if (res.stagedCount > 0) {
-        set({ workspaceOpen: true, trayOpen: true, workspaceTab: "changes", historyOpen: false });
+        get().setHistoryOpen(false);
+        get().openWorkspace("changes");
         if (get().detachedWorkspaceActive) {
           broadcastSync({ type: "open_workspace_tab", tab: "changes", game: batch.game });
         }
@@ -859,11 +918,26 @@ export const useAppStore = create<AppState>((set, get) => ({
           : { settingId: r.settingId, proposedValue: r.targetValue, why: r.why, tradeoff: r.tradeoff, confidence: r.whyBasis === "official" ? "medium" : "low",
               dimensions: [r.dimension], basedOn: r.basedOn.join("; ") },
       );
-      const proposal = await api.createProposal({ game, source, runId, title, items });
+      const card = recs.length === 1 && "cardId" in recs[0] ? recs[0] : null;
+      const proposal = card ? await api.stageDiscover(game, card.cardId) : await api.createProposal({ game, source, runId, title, items });
       const blocked = proposal.items.filter((i) => i.status === "blocked");
+      if (proposal.items.some((item) => item.status === "pending")) {
+        set((state) => ({
+          proposals: { ...state.proposals, [game]: [...(state.proposals[game] ?? []).filter((entry) => entry.id !== proposal.id), proposal] },
+          relevantNow: card && state.relevantNow[game] ? {
+            ...state.relevantNow,
+            [game]: { ...state.relevantNow[game]!, items: state.relevantNow[game]!.items.map((entry) =>
+              entry.cardId === card.cardId ? { ...entry, state: "staged" } : entry) },
+          } : state.relevantNow,
+        }));
+      }
       if (blocked.length) get().toast("warning", blocked.map((b) => b.statusReason).join(" "));
       else get().toast("info", `Prepared ${proposal.items.length} change(s) for review — nothing applied yet.`);
-      set({ workspaceOpen: true, trayOpen: true, workspaceTab: "changes" });
+      if (recs.some((entry) => "cardId" in entry)) {
+        const cardIds = new Set(recs.flatMap((entry) => "cardId" in entry ? [entry.cardId] : []));
+        set((state) => ({ openCards: Object.fromEntries(Object.entries(state.openCards).filter(([id]) => !cardIds.has(id))) }));
+      }
+      get().openWorkspace("changes");
       broadcastSync({ type: "state_changed", game });
     } catch (err) {
       get().toast("error", errText(err));
@@ -899,6 +973,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   rejectProposal: async (proposal, itemIds, reason) => {
+    trackStudyEvent("proposal_reject_clicked", { itemIds: itemIds ?? proposal.items.filter((item) => item.status === "pending").map((item) => item.id), reason }, { correlationId: proposal.id });
     try {
       await api.rejectProposal(proposal.id, itemIds, reason);
       get().toast("info", "Rejected — no settings were changed.");
@@ -910,6 +985,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   editProposalItem: async (proposal, itemId, value) => {
+    const item = proposal.items.find((entry) => entry.id === itemId);
+    trackStudyEvent("proposal_item_edited", { itemId, value }, { settingId: item?.settingId, correlationId: proposal.id });
     try {
       const updated = await api.editItem(proposal.id, itemId, value);
       set((s) => ({ proposals: { ...s.proposals, [proposal.game]: (s.proposals[proposal.game] ?? []).map((p) => (p.id === updated.id ? updated : p)) } }));
@@ -1040,7 +1117,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   markDiscoverSeen: (game) => {
     const rn = get().relevantNow[game];
     const ids = (rn?.items ?? [])
-      .filter((c) => c.state === "suggested" || c.state === "changed")
+      .filter((c) => isActiveDiscoverCard(c))
       .map((c) => c.cardId || c.settingId);
     set((s) => ({
       seenDiscoverIds: {
@@ -1141,11 +1218,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   navigateCrossGame: async (targetGame, settingId) => {
+    if (isStudyAttempt() && get().session?.selectedGame !== targetGame) return;
     const cur = get().session?.selectedGame;
     if (cur !== targetGame) {
       await get().switchGame(targetGame);
     }
-    get().goToSetting(targetGame, settingId, "assistant");
+    get().requestFocusInMainWindow(targetGame, settingId);
   },
 
   clearGoals: async (game) => {
@@ -1157,6 +1235,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   loadTraces: async () => set({ traces: await api.traces() }),
 
   reset: async (scenario, mode) => {
+    if (isStudyAttempt()) return;
     try {
       const res = await api.reset(scenario, mode);
       set({
@@ -1181,12 +1260,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   popOutWorkspace: (game) => {
-    const url = `?view=workspace&game=${game}`;
-    const win = window.open(url, "csc2524-adaptive-workspace", "width=1120,height=820");
+    const url = detachedLink(game, get().experimenterMode);
+    const name = workspaceId() ?? "developer";
+    const win = window.open(url, `csc2524-adaptive-workspace-${name}`, "width=1120,height=820");
     if (!win) {
       get().toast("warning", "Pop-up blocked — use 'Open in new tab ↗' or allow pop-ups.");
       return false;
     }
+    trackStudyEvent("workspace_popped_out", { game });
     detachedWindowRef = win;
     set({ detachedWorkspaceActive: true });
     win.focus?.();
@@ -1203,6 +1284,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   recallDetachedWorkspace: async () => {
+    trackStudyEvent("workspace_docked");
     clearDetachedLease();
     broadcastSync({ type: "workspace_recall" });
     try {
@@ -1219,3 +1301,6 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 }));
+
+setExperimenterHeader(() => useAppStore.getState().experimenterMode);
+configureStudyEvents(() => useAppStore.getState().experimenterMode);

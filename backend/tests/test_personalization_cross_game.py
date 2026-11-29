@@ -156,3 +156,34 @@ def test_no_history_abstention(services, client):
     result = run_chat(client, BROAD[0])["result"]
     assert not result["recommendations"] and not result["crossGameOpportunities"]
     assert "no current VALORANT edits" in result["reply"]
+
+
+def test_explicit_fact_is_distinct_from_default_and_weak_inspection(services, client):
+    set_condition(services, "adaptive", aiMode="fallback")
+    first = client.get("/api/games/valorant/relevant-now").json()
+    card = next(c for c in first["items"] if c["kind"] == "inspect")
+    client.post("/api/games/valorant/relevant-now/check", json={"checkId": card["cardId"]})
+    with closing(services.store.connect()) as conn:
+        view = cross_game_evidence(services.store, services.profile, conn, "valorant", "cs2")
+        assert view["weakInspections"][0]["settingId"] == card["settingId"]
+        assert not view["confirmedFacts"]
+    assert not compare(services)["opportunities"]
+    response = client.post("/api/profile/personal-facts", json={
+        "factKey": "mouse_sensitivity", "valueText": "0.35", "originGame": "valorant", "source": "user_explicit"
+    })
+    assert response.status_code == 200, response.text
+    sensitivity = compare(services)["opportunities"][0]
+    assert sensitivity["source"]["sourceKind"] == "default"
+    assert "confirmedFactId" in sensitivity["source"] and sensitivity["canStage"]
+
+
+def test_scoped_sensitivity_and_out_of_range_hipfire_remain_read_only(services, client):
+    set_condition(services, "adaptive", aiMode="fallback")
+    sid = "val.general.sensitivity_aim"
+    record(services.store, "valorant", [(sid, .4)])
+    scoped = run_chat(client, "Stage a match for my VALORANT scoped sensitivity in CS2.")["result"]
+    assert not scoped["recommendations"]
+    record(services.store, "valorant", [(sid, 3.0)])
+    hipfire = run_chat(client, "What was my mouse sensitivity in VALORANT, and what should I set it to in CS2?")["result"]
+    assert not hipfire["crossGameComparisons"][0]["sensitivityConversion"]["convertible"]
+    assert "outside the valid CS2 slider values" in hipfire["reply"]

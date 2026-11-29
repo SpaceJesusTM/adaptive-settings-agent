@@ -1,3 +1,6 @@
+import { trackStudyEvent } from "../study/events";
+import { DiscoverExposure } from "./DiscoverExposure";
+import { isActiveDiscoverCard } from "./discover";
 import { useEffect, useState } from "react";
 import type { GameId, RelevantCard } from "../api/types";
 import { gameName } from "../lib/format";
@@ -10,16 +13,14 @@ function toCard(c: RelevantCard, experimenterMode: boolean): CardModel {
     followup_rule: "Companion check",
     onboarding_observation: "Observed setup",
   };
-  const originText = experimenterMode
-    ? `${originMap[c.whyOrigin ?? ""] ?? "rule-based"}; ${c.whyBasis === "official" ? "official documentation" : "editorial match"}`
-    : originMap[c.whyOrigin ?? ""] ?? (c.kind === "inspect" ? "Observed setup" : "Suggestion grounded in game docs");
+  const originText = experimenterMode ? originMap[c.whyOrigin ?? ""] ?? "Rule-based" : "";
   return {
     key: c.cardId,
     kind: c.kind ?? "change",
     triggerLabel: c.triggerLabel,
     label: c.label,
     path: c.path,
-    from: c.currentDisplay,
+    from: c.liveDisplay ?? c.currentDisplay,
     to: c.targetDisplay,
     whatItDoes: c.whatItDoes,
     whatItDoesSource: c.whatItDoesSource,
@@ -36,9 +37,11 @@ function toCard(c: RelevantCard, experimenterMode: boolean): CardModel {
   };
 }
 
+const EMPTY_CARDS: RelevantCard[] = [];
 const DISMISS_REASONS = ["Not relevant to me", "Already checked it", "I prefer my current value"];
 
 const GROUP_ORDER: { key: NonNullable<RelevantCard["triggerGroup"]>; label: (game: GameId) => string }[] = [
+  { key: "cross_game", label: () => "From your other game" },
   { key: "context_event", label: () => "Responding to a simulated event" },
   { key: "followup", label: () => "Something worth checking after your recent change" },
   { key: "onboarding", label: (g) => `Getting started in ${gameName(g)}` },
@@ -61,15 +64,16 @@ export function RelevantNow({ game }: { game: GameId }) {
   const triggerContext = useAppStore((s) => s.triggerContext);
   const markDiscoverSeen = useAppStore((s) => s.markDiscoverSeen);
   const [dismissing, setDismissing] = useState<string | null>(null);
-  const items = rn?.items ?? [];
+  const allItems = rn?.items ?? EMPTY_CARDS;
+  const items = allItems.filter(isActiveDiscoverCard);
   const anyOpen = items.some((c) => openCards[c.cardId]);
-  const activeCount = items.filter((c) => c.state === "suggested" || c.state === "changed").length;
+  const activeCount = items.length;
 
   useEffect(() => {
-    if (items.length > 0) {
+    if (allItems.some(isActiveDiscoverCard)) {
       markDiscoverSeen(game);
     }
-  }, [game, items, markDiscoverSeen]);
+  }, [game, allItems, markDiscoverSeen]);
 
   const hasConfirmedOrDeliberateOb = items.some(
     (c) =>
@@ -81,8 +85,9 @@ export function RelevantNow({ game }: { game: GameId }) {
     : [
         GROUP_ORDER[0],
         GROUP_ORDER[1],
-        GROUP_ORDER[3],
         GROUP_ORDER[2],
+        GROUP_ORDER[4],
+        GROUP_ORDER[3],
       ];
 
   const groups = effectiveOrder.map((g) => ({
@@ -146,18 +151,24 @@ export function RelevantNow({ game }: { game: GameId }) {
           <div className="rn-cards">
             {grp.cards.map((c) => {
               const isPinned = pins.includes(c.settingId);
+              const action = (name: string, extra: Record<string, unknown> = {}) => trackStudyEvent(
+                "discover_card_action", { game, cardId: c.cardId, checkId: c.checkId, action: name, currentValue: c.liveValue ?? c.currentValue, ...extra },
+                { settingId: c.settingId, correlationId: c.cardId },
+              );
               return (
-                <div key={c.cardId} className="rn-card-wrap">
+                <DiscoverExposure key={c.cardId} card={c} game={game} revision={rn?.createdAt}>
                   <RecommendationCard
                     card={toCard(c, experimenterMode)}
                     open={Boolean(openCards[c.cardId])}
-                    onToggle={(o) => setCardOpen(c.cardId, o)}
-                    onShow={() => requestFocus(game, c.settingId)}
-                    onStage={c.kind === "inspect" ? undefined : () => void stage(game, [c], "rules", null, `Discover: ${c.label}`)}
-                    onMarkChecked={c.kind === "inspect" || c.checkId ? () => void markChecked(game, c.checkId ?? c.ruleId ?? c.cardId) : undefined}
-                    onDismiss={() => setDismissing(c.cardId)}
+                    onToggle={(o) => { action(o ? "open_details" : "close_details"); setCardOpen(c.cardId, o); }}
+                    onShow={() => { action("show_in_settings"); requestFocus(game, c.settingId); }}
+                    onStage={c.kind === "inspect" || c.state !== "suggested" || c.canStage === false ? undefined : () => { action("stage"); void stage(game, [c], "rules", null, `Discover: ${c.label}`); }}
+                    onMarkChecked={c.kind === "inspect" || c.checkId ? () => { action("mark_checked"); void markChecked(game, c.checkId ?? c.ruleId ?? c.cardId); } : undefined}
+                    onExplain={(open) => action(open ? "open_evidence" : "close_evidence")}
+                    diagnostics={experimenterMode}
+                    onDismiss={() => { action("open_dismiss"); setDismissing(c.cardId); }}
                     extraActions={
-                      <button type="button" className="btn btn-small btn-ghost" onClick={() => void togglePin(game, c.settingId)}>
+                      <button type="button" className="btn btn-small btn-ghost" onClick={() => { action(isPinned ? "unpin" : "pin"); void togglePin(game, c.settingId); }}>
                         {isPinned ? "Unpin" : "Pin"}
                       </button>
                     }
@@ -171,6 +182,7 @@ export function RelevantNow({ game }: { game: GameId }) {
                           type="button"
                           className="btn btn-small"
                           onClick={() => {
+                            action("dismiss", { reason: r });
                             void dismiss(game, c.settingId, r);
                             setDismissing(null);
                           }}
@@ -183,7 +195,7 @@ export function RelevantNow({ game }: { game: GameId }) {
                       </button>
                     </div>
                   ) : null}
-                </div>
+                </DiscoverExposure>
               );
             })}
           </div>

@@ -12,7 +12,7 @@ import sqlite3
 from typing import Any, Optional
 
 from ..catalog.schema import DIMENSION_LABELS
-from .cross_game import PERSONAL_TRANSFER_IDS, keybind_problem
+from .cross_game import PERSONAL_TRANSFER_IDS, keybind_problem, transfer_source_problem
 from .recommender import resolve_discover_card
 from .db import dumps, loads, new_id, now_iso, write_tx
 from .errors import Conflict, Invalid, NotFound
@@ -47,6 +47,8 @@ class ProposalService:
         current_goals = self.profile.session_goals(conn, game)
         cur_goal = current_goals[0] if current_goals else None
         protections = set((cur_goal or {}).get("protectedSettingIds") or ())
+        plan_obj = loads(p["plan_json"], None)
+        transfers = (plan_obj or {}).get("transfers", {})
         items = []
         for r in conn.execute("SELECT * FROM proposal_items WHERE proposal_id = ? ORDER BY position", (proposal_id,)):
             s = self.store.registry.setting(game, r["setting_id"])
@@ -59,6 +61,11 @@ class ProposalService:
             cur = values.get(s.id, {"value": None, "revision": 0})
             stale = int(cur["revision"]) != int(r["baseline_revision"])
             collision = keybind_problem(self.store, game, s.id, effective, flat) if s.controlType == "keybind" else None
+            transfer = transfers.get(s.id)
+            source_problem = (
+                transfer_source_problem(self.store, conn, transfer["source"])
+                if transfer and p["source"] != "history" and r["status"] == "pending" else None
+            )
             items.append({
                 "id": r["id"], "settingId": s.id, "label": s.exactLabel, "path": s.canonicalPath,
                 "category": s.category, "section": s.section, "applyMode": s.applyMode,
@@ -74,14 +81,16 @@ class ProposalService:
                 "locked": self.store.is_locked(conn, game, s.id),
                 "protectedReason": ("Your current goal keeps this setting unchanged."
                                     if r["status"] == "pending" and s.id in protections else None),
-                "unavailableReason": availability_problem(self.store.registry, s, {**flat, s.id: effective}, hw),
+                "unavailableReason": collision or source_problem or availability_problem(
+                    self.store.registry, s, {**flat, s.id: effective}, hw
+                ),
+                "transferEvidence": transfer["source"] if transfer else None,
                 "status": r["status"], "statusReason": r["status_reason"], "collisionReason": collision,
                 "why": r["why"], "tradeoff": r["tradeoff"], "whatItDoes": s.description,
                 "whatItDoesSource": s.descriptionSource, "sourceURL": s.sourceURL,
                 "confidence": r["confidence"], "dimensions": loads(r["dimensions_json"], []), "basedOn": r["based_on"],
             })
         keys = set(p.keys())
-        plan_obj = loads(p["plan_json"], None) if "plan_json" in keys else None
         ctx_snap = loads(p["context_snapshot_json"], None) if "context_snapshot_json" in keys else None
 
         freshness_status = "consistent"
@@ -622,10 +631,21 @@ class ProposalService:
                     changes = [Change(r["setting_id"],
                                       loads(r["edited_value_json"]) if r["edited_value_json"] is not None else loads(r["proposed_value_json"]),
                                       expected_revision=int(r["baseline_revision"])) for r in selected]
+                    plan = loads(p["plan_json"], {}) or {}
+                    transfers = plan.get("transfers", {})
+                    if transfers and p["source"] != "history":
+                        problems = []
+                        for change in changes:
+                            transfer = transfers.get(change.setting_id)
+                            if transfer and (reason := transfer_source_problem(self.store, conn, transfer["source"])):
+                                problems.append({"settingId": change.setting_id, "kind": "stale_source", "reason": reason})
+                        if problems:
+                            raise Conflict("Some source evidence changed.", code="stale_source",
+                                           details={"problems": problems})
                     key_changes = [c for c in changes if self.store.require_setting(p["game"], c.setting_id).controlType == "keybind"]
+                    current_values = self.store.flat_values(conn, p["game"])
                     if key_changes:
-                        proposed_keys = {**self.store.flat_values(conn, p["game"]),
-                                         **{c.setting_id: c.value for c in key_changes}}
+                        proposed_keys = {**current_values, **{c.setting_id: c.value for c in changes}}
                         problems = [
                             {"settingId": c.setting_id, "kind": "keybind_collision", "reason": reason}
                             for c in key_changes
@@ -635,15 +655,20 @@ class ProposalService:
                             raise Conflict("Resolve binding conflicts before applying.", code="keybind_collision",
                                            details={"problems": problems})
                     count_label = p["title"]
-                    if len(selected) != len(rows) and re.search(r"\(\d+(?: changes)?\)$", count_label):
-                        count_label = re.sub(r"\(\d+(?: changes)?\)$", f"({len(selected)} applied)", count_label)
+                    changed_count = sum(not values_equal(c.value, current_values.get(c.setting_id)) for c in changes)
+                    if changed_count != len(rows) and re.search(r"\(\d+(?: changes)?\)$", count_label):
+                        count_label = re.sub(r"\(\d+(?: changes)?\)$", f"({changed_count} applied)", count_label)
                     summary = self.store._apply_tx(conn, p["game"], changes, source=SOURCES[p["source"]],
                                                    label=count_label, enforce_locks=True, strict=True,
                                                    proposal_id=proposal_id, client_request_id=idempotency_key)
-                    plan = loads(p["plan_json"], {}) or {}
                     card = plan.get("discoverCard")
-                    if card and any(r["setting_id"] == card["settingId"] for r in selected):
+                    selected_ids = {r["setting_id"] for r in selected}
+                    if card and card["settingId"] in selected_ids:
                         resolve_discover_card(conn, self.store, p["game"], card, "applied")
+                    held = conn.execute("SELECT items_json FROM relevant_now WHERE game=?", (p["game"],)).fetchone()
+                    for suggestion in loads(held["items_json"], []) if held else []:
+                        if suggestion["settingId"] in selected_ids and suggestion["kind"] == "change":
+                            resolve_discover_card(conn, self.store, p["game"], suggestion, "applied")
                     ts = now_iso()
                     for idx, r in enumerate(selected):
                         conn.execute("UPDATE proposal_items SET status = 'applied', status_reason = NULL WHERE id = ?", (r["id"],))

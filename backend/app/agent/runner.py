@@ -299,11 +299,14 @@ class AgentRunner:
                 is_cross_game_query(message) and "sensitiv" in message.lower()
                 and ("valorant" in message.lower() or "cs2" in message.lower())
             ):
+                retrieval_started = time.perf_counter()
                 ctx = ToolContext(self.store, self.profile, game)
                 transfer_data = compare_cross_game_settings(ctx, message, extract_sensitivity_number(message))
                 # Saved abstract priorities continue through the normal objective planner when there are no concrete transfers.
                 if transfer_data["opportunities"] or not transfer_data["durablePriorities"] or not transfer_data["broadTransfer"]:
-                    status, validated, provenance = await self._cross_game_turn(handle, message, ai_mode, scope_override, transfer_data)
+                    status, validated, provenance = await self._cross_game_turn(
+                        handle, message, ai_mode, scope_override, transfer_data, retrieval_started
+                    )
                     self._finish(handle, status=status, result=validated, provenance=provenance,
                                  trace=trace, model_calls=model_calls, error=provenance.get("fallbackReason"), message=message)
                     return
@@ -479,24 +482,28 @@ class AgentRunner:
         )
 
     async def _cross_game_turn(
-        self, handle: RunHandle, message: str, ai_mode: str, scope_override: Optional[str], data: dict[str, Any]
+        self, handle: RunHandle, message: str, ai_mode: str, scope_override: Optional[str],
+        data: dict[str, Any], retrieval_started: float,
     ) -> tuple[str, dict[str, Any], dict[str, Any]]:
         ctx = ToolContext(self.store, self.profile, handle.game)
         handle.step("Checking the saved configurations in both games")
-        start = time.perf_counter()
         eligible, stage = transfer_plan(ctx, data, message)
-        stage = stage and scope_override != "explain_only" and not is_speculative(message)
+        stage = stage and not is_speculative(message)
         cap = 4 if data["broadTransfer"] else 3
+        if scope_override == "focused":
+            cap = min(cap, 3)
+        elif scope_override == "comprehensive" and data["broadTransfer"]:
+            cap = min(8, len(eligible))
         handle.telemetry.tools.append({
             "tool": "compare_cross_game_settings", "by": "workflow", "ok": True,
-            "args": {"query": message[:120]}, "ms": round((time.perf_counter() - start) * 1000),
+            "args": {"query": message[:120]}, "ms": round((time.perf_counter() - retrieval_started) * 1000),
             "observedSettings": len(data["observedSourceSettings"]), "eligibleSettings": len(eligible),
         })
 
         ranked = eligible
         status = "succeeded"
         provenance: dict[str, Any] = {"source": "rules", "model": None, "indicator": "Catalogue and history"}
-        if ai_mode != "fallback":
+        if ai_mode != "fallback" and stage and len(eligible) > 1:
             probe = await probe_ollama(self.settings)
             if probe["state"] == "connected":
                 try:
@@ -516,13 +523,13 @@ class AgentRunner:
                     else:
                         status = "fallback"
                         provenance["fallbackReason"] = "The local model did not return a valid selection."
-                except (TimeoutError, httpx.HTTPError, ResponseError) as exc:
+                except Exception as exc:  # A provider/parse failure leaves the deterministic comparison usable.
                     status = "fallback"
                     provenance["fallbackReason"] = f"Local model selection failed ({type(exc).__name__})."
             else:
                 status = "fallback"
                 provenance["fallbackReason"] = probe.get("message", "Local model unavailable.")
-        else:
+        elif ai_mode == "fallback":
             status = "fallback"
             provenance["fallbackReason"] = "Fallback mode is selected in the research controls."
         if status == "fallback":
@@ -548,7 +555,6 @@ class AgentRunner:
         )
         result = validate_draft(self.store, ctx.game, draft, source=provenance["source"],
                                 scope_plan=scope, max_recommendations=len(chosen), message=message,
-                                extra_protected=set(transfers).intersection(protected_setting_ids(self.store, ctx.game, message)),
                                 grounded_transfers=transfers)
         allowed = {r["settingId"] for r in result["recommendations"]}
         result.update(
@@ -557,7 +563,9 @@ class AgentRunner:
             crossGameComparisons=data["comparisons"], crossGameOpportunities=data["opportunities"],
             plan={**scope.to_meta(), "autoStage": stage,
                   "coverage": {"evaluatedCount": len(data["observedSourceSettings"]), "eligibleCount": len(eligible),
-                               "proposedCount": len(allowed), "byCategory": {}},
+                               "proposedCount": len(allowed), "byCategory": {},
+                               "alreadyAlignedCount": sum(o["aligned"] for o in data["opportunities"]),
+                               "manualCount": sum(not o["canStage"] and not o["aligned"] for o in data["opportunities"])},
                   "transfers": {sid: {"source": item["source"], "targetRevision": item["target"]["revision"]}
                                 for sid, item in transfers.items() if sid in allowed}},
         )

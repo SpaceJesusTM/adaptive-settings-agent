@@ -123,7 +123,7 @@ def discover_signature(card: dict[str, Any]) -> str:
     key = [card.get("triggerGroup"), card.get("kind"), card.get("dimension"), card.get("targetValue")]
     if card.get("triggerGroup") == "cross_game":
         obs = card["transferEvidence"]
-        key = ["cross_game", obs["game"], obs["settingId"], obs["value"], obs["sourceKind"]]
+        key = ["cross_game", obs["game"], obs["settingId"], obs["value"], obs["sourceKind"], obs.get("confirmedFactId")]
     elif card.get("triggerGroup") == "followup":
         key.append(card.get("triggerBatchId"))
     elif card.get("triggerGroup") == "onboarding":
@@ -1106,7 +1106,8 @@ class RelevantNowService:
             ):
                 card = loads(row["detail"], {})
                 setting = self.store.require_setting(game, card["settingId"])
-                card.update(liveValue=current[setting.id], liveDisplay=display_value(setting, current[setting.id]))
+                card.update(inspectedValue=card.get("liveValue"), inspectedDisplay=card.get("liveDisplay"),
+                            liveValue=current[setting.id], liveDisplay=display_value(setting, current[setting.id]))
                 inspections.append({
                     "entryType": "discover_inspection", "batchId": row["id"], "game": game,
                     "source": "discover_inspection", "sourceLabel": "Checked in Discover", "label": card["label"],

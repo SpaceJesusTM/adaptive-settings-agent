@@ -1,3 +1,4 @@
+import { trackStudyEvent } from "../../study/events";
 import { NotSimulated, SettingRow } from "../../components/settings/SettingRow";
 import type { GameView } from "../../components/settings/useGameView";
 import type { MenuSection } from "../../api/types";
@@ -91,7 +92,10 @@ export function Cs2Menu({ view, onOpenSearch }: { view: GameView; onOpenSearch: 
       ) : !isPromoted && tab.subtabMode === "anchors" ? (
         <nav className="cs2-subnav" aria-label={`${tab.label} sections`}>
           {tab.subtabs.map((s) => (
-            <button key={s.id} type="button" className="cs2-subtab" onClick={() => scrollTo(s.sections[0]?.id ?? s.id)}>
+            <button key={s.id} type="button" className="cs2-subtab" onClick={() => {
+              trackStudyEvent("menu_navigated", { game: "cs2", tabId: tab.id, subtabId: s.id, method: "anchor" });
+              scrollTo(s.sections[0]?.id ?? s.id);
+            }}>
               {s.label}
             </button>
           ))}

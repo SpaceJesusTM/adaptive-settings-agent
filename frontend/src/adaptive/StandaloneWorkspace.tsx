@@ -1,3 +1,5 @@
+import { isStudyAttempt } from "../study/location";
+import { trackStudyEvent } from "../study/events";
 import { useEffect, useState } from "react";
 import type { GameId } from "../api/types";
 import { ExperimenterDrawer } from "../components/chrome/ExperimenterDrawer";
@@ -27,7 +29,7 @@ export function StandaloneWorkspace() {
   }, [experimenterMode, chatTab]);
 
   useEffect(() => {
-    if (recalled) return;
+    if (recalled || session.condition !== "adaptive") return;
     writeDetachedLease(TAB_SENDER_ID);
     broadcastSync({ type: "workspace_attached" });
     const hb = window.setInterval(() => {
@@ -64,9 +66,10 @@ export function StandaloneWorkspace() {
       clearDetachedLease(TAB_SENDER_ID);
       broadcastSync({ type: "workspace_closed" });
     };
-  }, [recalled]);
+  }, [recalled, session.condition]);
 
   const dockBack = () => {
+    trackStudyEvent("workspace_docked");
     clearDetachedLease(TAB_SENDER_ID);
     broadcastSync({ type: "workspace_closed" });
     try {
@@ -83,6 +86,10 @@ export function StandaloneWorkspace() {
   };
 
   const game = session.selectedGame;
+  const navigateAssistant = (destination: typeof chatTab) => {
+    if (destination !== chatTab) trackStudyEvent("assistant_tab_navigated", { game, tab: destination === "main" ? "chat" : destination, mode: "standalone" });
+    setChatTab(destination);
+  };
   const pendingCount = proposals
     .filter((p) => p.status === "pending")
     .reduce((n, p) => n + p.items.filter((i) => i.status === "pending").length, 0);
@@ -91,7 +98,7 @@ export function StandaloneWorkspace() {
     return (
       <div className="standalone-shell">
         <header className="studybar standalone-bar">
-          <strong>Adaptive Workspace</strong>
+          <strong>GamePlan</strong>
           <span className="sb-sim-pill" role="note">
             Simulated settings — no real changes to VALORANT or CS2
           </span>
@@ -116,11 +123,11 @@ export function StandaloneWorkspace() {
     return (
       <div className="standalone-shell">
         <header className="studybar standalone-bar">
-          <strong>Adaptive Workspace</strong>
+          <strong>GamePlan</strong>
           <span className="sb-sim-pill" role="note">
             Simulated settings — no real changes to VALORANT or CS2
           </span>
-          {experimenterMode ? (
+          {experimenterMode && !isStudyAttempt() ? (
             <button type="button" className="sb-btn is-accent" onClick={() => void setCondition("adaptive")}>
               Switch to B · Adaptive
             </button>
@@ -142,12 +149,8 @@ export function StandaloneWorkspace() {
           </button>
         </header>
         <div className="standalone-empty">
-          <p>The Adaptive Workspace is only active in the adaptive study condition.</p>
-          {experimenterMode ? (
-            <button type="button" className="btn btn-primary" onClick={() => void setCondition("adaptive")}>
-              Switch study condition to B · Adaptive
-            </button>
-          ) : null}
+          <p>Continue in the main settings window.</p>
+          {experimenterMode ? <button type="button" className="btn" onClick={() => setHistoryOpen(true)}>History</button> : null}
         </div>
       </div>
     );
@@ -168,13 +171,13 @@ export function StandaloneWorkspace() {
           Simulated settings — no real changes to VALORANT or CS2
         </span>
 
-        <div className="sb-seg" role="group" aria-label="Game">
+        {!isStudyAttempt() ? <div className="sb-seg" role="group" aria-label="Game">
           {(["valorant", "cs2"] as GameId[]).map((g) => (
             <button key={g} type="button" aria-pressed={g === game} className={g === game ? "is-on" : ""} onClick={() => g !== game && void switchGame(g)}>
               {gameName(g)}
             </button>
           ))}
-        </div>
+        </div> : null}
 
         <button type="button" className="sb-btn" onClick={() => setHistoryOpen(true)}>
           History
@@ -225,14 +228,14 @@ export function StandaloneWorkspace() {
               </div>
             ) : null}
             <nav className="assistant-tabs" role="tablist" aria-label="Standalone assistant views">
-              <button type="button" role="tab" aria-selected={chatTab === "main"} className={chatTab === "main" ? "is-on" : ""} onClick={() => setChatTab("main")}>
+              <button type="button" role="tab" aria-selected={chatTab === "main"} className={chatTab === "main" ? "is-on" : ""} onClick={() => navigateAssistant("main")}>
                 Chat
               </button>
-              <button type="button" role="tab" aria-selected={chatTab === "prefs"} className={chatTab === "prefs" ? "is-on" : ""} onClick={() => setChatTab("prefs")}>
+              <button type="button" role="tab" aria-selected={chatTab === "prefs"} className={chatTab === "prefs" ? "is-on" : ""} onClick={() => navigateAssistant("prefs")}>
                 My Priorities
               </button>
               {experimenterMode ? (
-                <button type="button" role="tab" aria-selected={chatTab === "trace"} className={chatTab === "trace" ? "is-on" : ""} onClick={() => setChatTab("trace")}>
+                <button type="button" role="tab" aria-selected={chatTab === "trace"} className={chatTab === "trace" ? "is-on" : ""} onClick={() => navigateAssistant("trace")}>
                   Trace
                 </button>
               ) : null}
@@ -245,11 +248,11 @@ export function StandaloneWorkspace() {
               <div className="assistant-scroll">
                 <PreferencesPanel game={game} />
               </div>
-            ) : (
+            ) : experimenterMode ? (
               <div className="assistant-scroll">
                 <TracePanel />
               </div>
-            )}
+            ) : null}
           </aside>
         ) : null}
       </div>

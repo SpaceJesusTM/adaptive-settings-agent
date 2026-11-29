@@ -8,6 +8,7 @@ export type CardState =
   | "checked"
   | "no_longer_relevant"
   | "dismissed"
+  | "rejected"
   | "locked"
   | "changed"
   | "stale"
@@ -20,6 +21,7 @@ const STATE_LABEL: Record<CardState, string> = {
   checked: "Checked",
   no_longer_relevant: "No longer relevant",
   dismissed: "Dismissed",
+  rejected: "Rejected",
   locked: "Locked by you",
   changed: "Setting changed since",
   stale: "No longer available",
@@ -56,6 +58,8 @@ export function RecommendationCard({
   onStage,
   onMarkChecked,
   onDismiss,
+  onExplain,
+  diagnostics = false,
   extraActions,
 }: {
   card: CardModel;
@@ -65,6 +69,8 @@ export function RecommendationCard({
   onStage?: () => void;
   onMarkChecked?: () => void;
   onDismiss?: () => void;
+  onExplain?: (open: boolean) => void;
+  diagnostics?: boolean;
   extraActions?: ReactNode;
 }) {
   const [localOpen, setLocalOpen] = useState(false);
@@ -116,7 +122,7 @@ export function RecommendationCard({
       ) : null}
       <div className="rec-why">
         <span className="layer-label">
-          Why suggested now <span className="rec-origin-chip">{card.whyOrigin}</span>
+          Why suggested now {diagnostics && card.whyOrigin ? <span className="rec-origin-chip">{card.whyOrigin}</span> : null}
         </span>
         <p>{card.why}</p>
       </div>
@@ -126,7 +132,7 @@ export function RecommendationCard({
       {expanded ? (
         <div className="rec-layers">
           <div className="layer">
-            <span className="layer-label">What this setting does <small>(from {descriptionSourceLabel(card.whatItDoesSource)})</small></span>
+            <span className="layer-label">What this setting does {diagnostics ? <small>(from {descriptionSourceLabel(card.whatItDoesSource)})</small> : null}</span>
             <p>{card.whatItDoes}</p>
           </div>
           {card.tradeoff ? (
@@ -136,7 +142,7 @@ export function RecommendationCard({
             </div>
           ) : null}
           <p className="layer-source">
-            {verificationLabel(card.verificationStatus)} ·{" "}
+            {diagnostics ? `${verificationLabel(card.verificationStatus)} · ` : ""}
             <a href={card.sourceURL} target="_blank" rel="noreferrer noopener">source</a>
           </p>
         </div>
@@ -147,7 +153,7 @@ export function RecommendationCard({
           <ul>
             {card.dimensionLabel ? <li>Focus: <strong>{card.dimensionLabel}</strong></li> : null}
             {card.basedOn.map((b) => <li key={b}>Evidence: {b}</li>)}
-            <li>Origin: {card.whyOrigin}</li>
+            {diagnostics && card.whyOrigin ? <li>Origin: {card.whyOrigin}</li> : null}
             <li>Nothing changes automatically without your action.</li>
           </ul>
         </div>
@@ -160,7 +166,7 @@ export function RecommendationCard({
         {inspectOnly && onMarkChecked && !resolved ? (
           <button type="button" className="btn btn-small btn-primary" onClick={onMarkChecked}>Mark checked</button>
         ) : null}
-        <button type="button" className="btn btn-small btn-ghost" aria-expanded={showWhy} onClick={() => setShowWhy((v) => !v)}>Why this?</button>
+        <button type="button" className="btn btn-small btn-ghost" aria-expanded={showWhy} onClick={() => { onExplain?.(!showWhy); setShowWhy(!showWhy); }}>Why this?</button>
         {extraActions}
         {onDismiss && !resolved ? <button type="button" className="btn btn-small btn-ghost" onClick={onDismiss}>Dismiss</button> : null}
       </footer>

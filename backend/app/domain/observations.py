@@ -252,6 +252,11 @@ def build_observed_summary(store, profile, conn: sqlite3.Connection, current_gam
         if tgt_obs and (tgt_obs["deliberate"] or not src_obs or not _values_match_text(tgt_obs["display"], src_obs["display"])):
             key_settings.append(tgt_obs)
 
+    represented = {row["settingId"] for row in key_settings}
+    key_settings.extend(
+        row for row in evidence["sourceSettings"].values()
+        if row["sourceKind"] in {"user_manual", "reverted"} and row["settingId"] not in represented
+    )
     sess = store.session(conn)
     batches = conn.execute(
         "SELECT id, game, source, label, created_at FROM change_batches "
@@ -289,7 +294,7 @@ def build_observed_summary(store, profile, conn: sqlite3.Connection, current_gam
 
     discrepancies = detect_fact_discrepancies(store, profile, conn)
     return {
-        "keySettings": key_settings[:6],
+        "keySettings": key_settings,
         "crossGameEvidence": {
             **evidence,
             "sourceSettings": {

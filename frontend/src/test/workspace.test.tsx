@@ -1010,8 +1010,9 @@ describe("Autonomy, Adaptivity & Coherence UI features", () => {
     expect(screen.getByRole("button", { name: "Apply selected changes (4)" })).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("tab", { name: /^Discover/ }));
-    expect(screen.getByText("Checked")).toBeInTheDocument();
-    expect(screen.getByText("Companion check")).toBeInTheDocument();
+    // Completed Discover checks are read through History, not retained in the active list.
+    expect(screen.queryByText("Checked")).not.toBeInTheDocument();
+    expect(screen.getByText("VSync is Off.")).toBeInTheDocument();
   });
 
   it("HistoryDrawer distinguishes Request excerpt from full Original request and shows Outdated badge", () => {
