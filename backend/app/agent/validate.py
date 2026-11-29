@@ -15,7 +15,8 @@ from ..domain.store import Store
 from ..domain.values import ValueError_, availability_problem, display_value, normalize_value, values_equal
 from .intent import classify, is_goal_statement, is_speculative
 from .schemas import AssistantDraft
-from .objective import Objective, explicit_memory_clauses, interpret_objective, protected_setting_ids, quoted_as_example
+from .objective import Objective, explicit_memory_clauses, extreme_goal_hint, interpret_objective, protected_setting_ids, quoted_as_example
+from .scope import scope_allows_setting
 from .explain import explanation_target, named_controls
 
 MAX_RECOMMENDATIONS = 3
@@ -87,6 +88,7 @@ def validate_draft(
     focused_setting_id: Optional[str] = None,
     objective_override: Objective | None = None,
     extra_protected: set[str] | None = None,
+    grounded_transfers: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     conn = store.connect()
     try:
@@ -134,9 +136,14 @@ def validate_draft(
             filtered.append({**base, "kind": "duplicate", "reason": f"{s.exactLabel} was suggested twice."})
             continue
         seen.add(s.id)
-        if not s.aiProposable or s.controlType in ("keybind", "preset", "color"):
+        if scope_plan is not None and not scope_allows_setting(scope_plan, s):
+            filtered.append({**base, "settingId": s.id, "kind": "outside_requested_scope",
+                             "reason": f"{s.exactLabel} is outside the requested graphics and frame-pacing scope."})
+            continue
+        transfer = (grounded_transfers or {}).get(s.id)
+        if transfer is None and (not s.aiProposable or s.controlType in ("keybind", "preset", "color")):
             filtered.append({**base, "settingId": s.id, "kind": "not_proposable",
-                             "reason": f"{s.exactLabel} is a personal or hardware-specific setting; the assistant does not propose values for it."})
+                             "reason": f"{s.exactLabel} is a personal or hardware-specific setting; this request has no eligible reviewable value for it."})
             continue
         if s.id in protected:
             filtered.append({**base, "settingId": s.id, "kind": "protected_by_request",
@@ -149,6 +156,15 @@ def validate_draft(
             value = normalize_value(s, r.proposed_value, strict=True)
         except ValueError_ as exc:
             filtered.append({**base, "settingId": s.id, "kind": "invalid_value", "reason": str(exc)})
+            continue
+        endpoint = extreme_goal_hint(s, scope_plan.objective_strength) if scope_plan is not None else None
+        if endpoint is not None and not any(values_equal(value, target) for target in endpoint.prefer):
+            filtered.append({**base, "settingId": s.id, "kind": "outside_requested_objective",
+                             "reason": f"{s.exactLabel} has a valid option better aligned with the requested objective."})
+            continue
+        if transfer and not values_equal(value, transfer["targetValue"]):
+            filtered.append({**base, "settingId": s.id, "kind": "invalid_value",
+                             "reason": "The value does not match the grounded transfer."})
             continue
         current = values.get(s.id)
         if values_equal(current, value):
@@ -195,7 +211,9 @@ def validate_draft(
                 s.riskOrTradeoffs if s.riskOrTradeoffs and s.riskOrTradeoffs not in (r.tradeoff_note or "") else None])) or None,
             "confidence": r.confidence,
             "dimension": dim, "dimensionLabel": DIMENSION_LABELS.get(dim) if dim else None,
-            "basedOn": based_on, "crossGame": cross_game,
+            "basedOn": transfer["basedOn"] if transfer else based_on,
+            "crossGame": bool(transfer) or cross_game,
+            **({"transferEvidence": transfer["source"], "collisionReason": transfer["collisionReason"]} if transfer else {}),
             "source": source,
         })
 

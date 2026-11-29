@@ -292,3 +292,89 @@ def langchain_tools() -> list[Any]:
         tools.append(StructuredTool.from_function(func=_unused, name=name, description=spec["description"],
                                                   args_schema=spec["args"]))
     return tools
+
+
+def transfer_plan(ctx: ToolContext, data: dict[str, Any], query: str) -> tuple[list[dict[str, Any]], bool]:
+    """Bound a transfer turn to retrieved candidates and the active workspace."""
+    from .objective import protected_setting_ids
+
+    eligible = []
+    protected = protected_setting_ids(ctx.store, ctx.game, query)
+    if data["targetGame"] == ctx.game:
+        conn = ctx.store.connect()
+        try:
+            staged = {row["setting_id"] for row in conn.execute(
+                "SELECT i.setting_id FROM proposal_items i JOIN proposals p ON p.id = i.proposal_id "
+                "WHERE p.game = ? AND p.status = 'pending' AND i.status = 'pending'", (ctx.game,)
+            )}
+        finally:
+            conn.close()
+        seen = staged | protected
+        scoped_only = re.search(r"\b(?:scoped|zoom|ads|scope multiplier)\b", query, re.I) and not re.search(
+            r"\b(?:hipfire|360|aim sensitivity)\b", query, re.I
+        )
+        explicit_conversion = next((c["sensitivityConversion"] for c in data["comparisons"]
+                                    if c.get("sensitivityConversion", {}).get("sourceOrigin") == "user_message"), None)
+        for item in data["opportunities"]:
+            if item["topic"] == "mouse_sensitivity" and (
+                scoped_only or (explicit_conversion and item["targetValue"] != explicit_conversion.get("convertedValue"))
+            ):
+                continue
+            sid = item["settingId"]
+            if not item["canStage"] or sid in seen or (data["broadTransfer"] and item["collisionReason"]):
+                continue
+            seen.add(sid)
+            eligible.append({
+                **item, "label": item["target"]["label"], "currentDisplay": item["target"]["display"],
+                "dimensionLabel": DIMENSION_LABELS[item["dimension"]], "whyBasis": "editorial",
+                "why": f"{item['basedOn']} {item['why']}",
+            })
+    q = query.strip()
+    advisory = re.match(r"^(?:what|where|why|how|explain|compare)\b", q, flags=re.I)
+    avoid_stage = re.search(r"\b(?:no changes|without (?:staging|changing)|(?:don't|do not) (?:stage|change))\b", q, flags=re.I)
+    explicit_stage = re.search(r"\b(?:stage|queue|prepare)\b", q, flags=re.I) or (
+        not advisory and re.search(r"\b(?:transfer|match|carry over|set|bind|configure)\b", q, flags=re.I)
+    )
+    return eligible, bool(not avoid_stage and (data["broadTransfer"] or explicit_stage))
+
+
+def transfer_response(data: dict[str, Any], selected: list[dict[str, Any]]) -> str:
+    source = "VALORANT" if data["sourceGame"] == "valorant" else "CS2"
+    target = "CS2" if data["targetGame"] == "cs2" else "VALORANT"
+    conv = next((c["sensitivityConversion"] for c in data["comparisons"] if c.get("sensitivityConversion")), None)
+    if conv and not data["broadTransfer"] and not selected:
+        if not conv["convertible"]:
+            return " ".join(filter(None, (conv.get("sourceNote"), conv.get("reason"))))
+        return " ".join([
+            conv["sourceNote"],
+            f"{target} {conv.get('targetSettingLabel', 'sensitivity')} is currently {conv.get('currentTargetDisplay', 'unknown')}. "
+            f"Try {conv['convertedValue']:g} for a 360° match ({conv['formula']}).",
+            *conv["assumptions"], *conv["caveats"],
+        ])
+
+    if not data["opportunities"]:
+        if data["comparisons"] and not data["broadTransfer"]:
+            return data["comparisons"][0]["summary"] + " " + data["comparisons"][0]["safetyNote"]
+        return f"I found no current {source} edits that support a validated {target} transfer. Your saved setup is available to inspect."
+
+    explanation = []
+    if selected:
+        explanation.append(f"Prepared {len(selected)} {target} suggestions in Changes for review, based on your {source} setup.")
+    else:
+        explanation.append(f"Here is what your {source} setup suggests checking in {target}.")
+    selected_ids = {item["settingId"] for item in selected}
+    extra = [o for o in data["opportunities"] if o["settingId"] not in selected_ids]
+    extra.sort(key=lambda o: (not bool(o["collisionReason"]), o["topic"] != "positional_audio", -o["score"]))
+    if selected and data["broadTransfer"]:
+        # Keep the concise review focused, while still naming a closely related graphics comparison if unselected.
+        shader = next((o for o in extra if o["topic"] == "material_quality"), None)
+        if shader:
+            explanation.append(
+                f"{shader['source']['label']} is {shader['source']['display']} in {source}. "
+                f"{shader['target']['label']} in {target} is a comparable surface-effects trade-off."
+            )
+    for item in (selected[:4] + extra[:2] if selected else extra[:4]):
+        label, current = item["target"]["label"], item["target"]["display"]
+        suggested = f" → {item['targetDisplay']}" if item["canStage"] and not item["collisionReason"] else ""
+        explanation.append(f"{label} ({current}{suggested}). {item['basedOn']} {item['why'].removeprefix(item['basedOn'] + ' ')}")
+    return "\n\n".join(explanation)[:1800]

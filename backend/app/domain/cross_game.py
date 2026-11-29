@@ -2,21 +2,21 @@
 
 Every relationship between VALORANT and Counter-Strike 2 controls is anchored to real setting IDs
 in data/catalogs/*.json and explicitly classifies semantic equivalence vs. structural differences.
-Personal controls (mouse sensitivity, keybindings, custom crosshairs) are NEVER automatically copied
-or proposed as silent edits across games.
+Validated hipfire and communication-key transfers can be staged for explicit review.
 """
 from __future__ import annotations
 
 import re
 import sqlite3
+from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
 from ..catalog.loader import CatalogRegistry, coerce_number
 from ..catalog.schema import DIMENSION_LABELS
-from .observations import detect_fact_discrepancies, observe_setting
+from .observations import FACT_SETTING_MAP, detect_fact_discrepancies, setting_observations
 from .profile import ProfileService
 from .store import Store
-from .values import display_value
+from .values import ValueError_, availability_problem, display_value, normalize_value, values_equal
 
 RelationshipKind = Literal[
     "direct_equivalent",
@@ -42,9 +42,18 @@ def parse_cross_game_direction(query: str, current_game: str) -> tuple[str, str,
     q = (query or "").lower()
     other = "valorant" if current_game == "cs2" else "cs2"
     has_val = bool(re.search(r"\bvalorant\b", q))
-    has_cs2 = bool(re.search(r"\bcs2\b|counter-?strike", q))
+    q = re.sub(r"\bcounter[ -]?strike(?:\s*2)?\b", "cs2", q)
+    has_cs2 = bool(re.search(r"\bcs2\b", q))
 
     if has_val and has_cs2:
+        explicit_source = re.search(r"\bfrom\s+(valorant|cs2)\b", q)
+        explicit_target = re.search(r"\b(?:to|into|for)\s+(valorant|cs2)\b", q)
+        if explicit_source:
+            src = explicit_source.group(1)
+            return src, "cs2" if src == "valorant" else "valorant", True
+        if explicit_target:
+            dst = explicit_target.group(1)
+            return "cs2" if dst == "valorant" else "valorant", dst, True
         if re.search(
             r"\b(?:valorant|my valorant)\b[^?.!]{0,50}\b(?:to|into|in|for|as)\b[^?.!]{0,30}\bcs2\b"
             r"|\bfrom\s+valorant\b"
@@ -113,7 +122,7 @@ CROSS_GAME_MAPPINGS: list[dict[str, Any]] = [
             "In CS2, if you use Push-to-Talk in external apps or saw audio hitches on key press, Steam also exposes "
             "Streamlined Push To Talk; unlike VALORANT, CS2 does not split Team vs Party voice bindings."
         ),
-        "safetyNote": "Keybindings are personal controls — navigate to CS2 Use Microphone and rebind manually if desired.",
+        "safetyNote": "A grounded team-voice transfer can be reviewed. Choose a free key before applying.",
         "proposable": False,
     },
     {
@@ -142,7 +151,7 @@ CROSS_GAME_MAPPINGS: list[dict[str, Any]] = [
             "Physical 360° match does NOT mean identical visual feel: default 16:9 horizontal FOV differs "
             "(103° in VALORANT vs ~106.26° in CS2), and weapon ADS vs CS2 AWP/Scout zoom multipliers scale differently."
         ),
-        "safetyNote": "Mouse sensitivity is never auto-applied or AI-proposed. Enter your confirmed source sensitivity to calculate a starting point, then adjust in menu.",
+        "safetyNote": "A grounded hipfire conversion can be staged for review. Apply explicitly after checking DPI and aim feel.",
         "proposable": False,
     },
     {
@@ -210,7 +219,7 @@ CROSS_GAME_MAPPINGS: list[dict[str, Any]] = [
             "Also check Duck Mode / Walk Mode (Hold vs Toggle) in CS2 Keyboard & Mouse Settings if you rely on hold-to-walk "
             "precision, and rebind Player Ping intentionally if you are accustomed to Z in VALORANT (CS2 defaults MOUSE3)."
         ),
-        "safetyNote": "Personal movement and communication keybindings must always be set directly in the menu.",
+        "safetyNote": "A grounded ping-key transfer can be staged for review. Check current bindings before applying.",
         "proposable": False,
     },
     {
@@ -325,8 +334,8 @@ CROSS_GAME_MAPPINGS: list[dict[str, Any]] = [
         ],
         "personalFactKeys": [],
         "summary": (
-            "VALORANT's Enable HRTF (with Stereo speakers) and CS2's Perspective Correction + Crisp EQ Profile serve the "
-            "same spatial footstep clarity goal."
+            "VALORANT offers an Enable HRTF toggle. In CS2, Perspective Correction changes how you hear sound direction. "
+            "EQ profiles change frequency balance."
         ),
         "differences": (
             "CS2 provides headphone EQ profiles (Natural / Crisp / Smooth) directly in audio settings rather than a single HRTF toggle."
@@ -347,6 +356,10 @@ def validate_cross_game_mappings(registry: CatalogRegistry) -> list[str]:
         for sid in m["cs2Ids"]:
             if registry.setting("cs2", sid) is None:
                 errors.append(f"{m['id']}: unknown cs2 settingId '{sid}'")
+    for transfer in TRANSFERS:
+        for game, sid in (("valorant", transfer.val), ("cs2", transfer.cs2)):
+            if registry.setting(game, sid) is None:
+                errors.append(f"{transfer.topic}: unknown {game} settingId '{sid}'")
     return errors
 
 
@@ -461,6 +474,34 @@ def compare_cross_game(
     else:
         src_game, tgt_game, explicit_dir = parse_cross_game_direction(query, current_game)
 
+    evidence = cross_game_evidence(store, profile, conn, src_game, tgt_game)
+    opportunities = cross_game_opportunities(store, profile, conn, evidence)
+    personalized = is_personalized_transfer_query(query, current_game)
+    specific_topics = set()
+    for mapping in CROSS_GAME_MAPPINGS:
+        for kw in mapping["keywords"]:
+            if kw in {"use", "inspect", "convert", "controls", "same key", "mouse", "color", "he", "talk"}:
+                continue
+            if re.search(rf"\b{re.escape(kw)}\b", q):
+                specific_topics.add(mapping["id"])
+    for topic, names in {
+        "anti_aliasing": r"anti.alias|msaa",
+        "texture_quality": r"texture|graphics|video",
+        "material_quality": r"material|shader|graphics|video",
+        "texture_filtering": r"anisotropic|texture filtering|graphics|video",
+        "volume": r"volume|loudness",
+        "radar": r"minimap|radar",
+    }.items():
+        if re.search(names, q):
+            specific_topics.add(topic)
+    relevant = [o for o in opportunities if not specific_topics or o["topic"] in specific_topics]
+    transfer_fields = {
+        "personalized": personalized,
+        "broadTransfer": personalized and not specific_topics,
+        "opportunities": relevant,
+        "observedSourceSettings": [o for o in evidence["sourceSettings"].values() if o["sourceKind"] != "default"],
+    }
+
     val_vals = store.flat_values(conn, "valorant")
     cs2_vals = store.flat_values(conn, "cs2")
     facts = profile.personal_facts(conn)
@@ -493,7 +534,8 @@ def compare_cross_game(
 
     if not scored:
         return {
-            "matched": False,
+            **transfer_fields,
+            "matched": bool(relevant and personalized),
             "currentGame": current_game,
             "sourceGame": src_game,
             "targetGame": tgt_game,
@@ -505,6 +547,7 @@ def compare_cross_game(
                 for p in prefs
             ],
             "note": (
+                f"Found {len(relevant)} source-grounded comparisons." if relevant and personalized else
                 "No direct curated analogy matched that request across VALORANT and CS2. "
                 "Ask about push-to-talk, mouse sensitivity, abilities vs. grenades, movement/use keys, crosshairs, or V-Sync/Reflex/contrast/audio."
             ),
@@ -530,7 +573,7 @@ def compare_cross_game(
                 comp_discrepancies.append(disc)
 
         discrepancy_note = " ".join(d["explanation"] for d in comp_discrepancies) if comp_discrepancies else None
-        primary_src_obs = observe_setting(store, conn, src_game, src_settings[0]["settingId"]) if src_settings else None
+        primary_src_obs = evidence["sourceSettings"].get(src_settings[0]["settingId"]) if src_settings else None
 
         item: dict[str, Any] = {
             "id": m["id"],
@@ -543,7 +586,7 @@ def compare_cross_game(
             "summary": m["summary"],
             "differences": m["differences"],
             "safetyNote": m["safetyNote"],
-            "proposable": m["proposable"],
+            "proposable": m["proposable"] or any(o["topic"] == m["id"] and o["canStage"] for o in relevant),
             "valorantSettings": val_settings,
             "cs2Settings": cs2_settings,
             "confirmedFacts": matching_facts,
@@ -601,6 +644,7 @@ def compare_cross_game(
         comparisons.append(item)
 
     return {
+        **transfer_fields,
         "matched": True,
         "currentGame": current_game,
         "sourceGame": src_game,
@@ -613,3 +657,239 @@ def compare_cross_game(
             for p in prefs
         ],
     }
+
+
+def cross_game_evidence(store: Store, profile: ProfileService, conn: sqlite3.Connection,
+                        source_game: str, target_game: str) -> dict[str, Any]:
+    """Read the actual workspaces with separate provenance for settings and confirmed memory."""
+    observed = setting_observations(store, conn, source_game)
+    supporting: dict[str, list[str]] = {}
+    contrary = set()
+    for sid, row in observed.items():
+        if row["sourceKind"] != "user_manual":
+            continue
+        for hint in store.require_setting(source_game, sid).goalHints:
+            before = any(values_equal(row["initialValue"], v) for v in hint.prefer)
+            after = any(values_equal(row["value"], v) for v in hint.prefer)
+            if after and not before:
+                supporting.setdefault(hint.dimension, []).append(sid)
+            elif before and not after:
+                contrary.add(hint.dimension)
+    return {
+        "sourceGame": source_game,
+        "targetGame": target_game,
+        "sourceSettings": observed,
+        "tentativePatterns": [
+            {"dimension": dimension, "settingIds": ids}
+            for dimension, ids in supporting.items() if len(ids) >= 2 and dimension not in contrary
+        ],
+        "targetSettings": setting_observations(store, conn, target_game),
+        "confirmedFacts": [f for f in profile.personal_facts(conn)
+                           if f.get("originGame") == source_game and f["source"] != "seed"],
+        "confirmedPriorities": [p for p in profile.applicable_preferences(conn, target_game)
+                                if p["scope"] == "durable" and p["source"] != "seed"],
+        "weakInspections": [
+            {"settingId": row["setting_id"], "observedAt": row["created_at"]}
+            for row in conn.execute(
+                "SELECT setting_id,created_at FROM evidence WHERE game=? AND kind='discover_inspection' "
+                "ORDER BY rowid DESC LIMIT 12", (source_game,)
+            )
+        ],
+    }
+
+
+@dataclass(frozen=True)
+class Transfer:
+    topic: str
+    val: str
+    cs2: str
+    dimension: str
+    score: float
+    explanation: str
+    val_to_cs2: Optional[dict[str, str]] = None
+    kind: str = "inspect"
+
+
+TRANSFERS = (
+    Transfer("mouse_sensitivity", "val.general.sensitivity_aim", "cs2.kbmouse.mouse_sensitivity",
+             "comfort", 3.2, "Match physical hipfire turn distance as a starting point.", kind="sensitivity"),
+    Transfer("push_to_talk", "val.controls.key_team_ptt", "cs2.kbmouse.key_mic", "communication", 2.5,
+             "Carry over the key used for team voice. CS2 uses it when Voice/Microphone Mode is Push to Use Mic.",
+             kind="key"),
+    Transfer("movement_and_use_keys", "val.controls.key_ping", "cs2.kbmouse.key_player_ping", "communication", 2.4,
+             "Both controls place a player ping. Check the key against other bindings before applying.", kind="key"),
+    Transfer("frame_pacing_latency", "val.video.vsync", "cs2.video.vsync", "input_latency", 3.4,
+             "VSync synchronizes frames to the display. Disabling it can reduce waiting at the cost of possible tearing.",
+             {"off": "0", "on": "1"}),
+    Transfer("anti_aliasing", "val.video.anti_aliasing", "cs2.video.msaa", "visibility", 3.1,
+             "Match the MSAA sample count as a starting point for balancing edge clarity and rendering cost.",
+             {"none": "0", "msaa_2x": "2", "msaa_4x": "4"}),
+    Transfer("texture_quality", "val.video.texture_quality", "cs2.video.model_texture_detail", "visual_quality", 3.0,
+             "Model / Texture Detail is the closest control for balancing texture detail and rendering cost. It also changes model detail.",
+             {"low": "0", "med": "1", "high": "2"}),
+    Transfer("material_quality", "val.video.material_quality", "cs2.video.shader_detail", "performance", 2.9,
+             "Shader Detail is a comparable performance trade-off for surface effects. The engines render different materials.",
+             {"low": "0", "high": "1"}),
+    Transfer("positional_audio", "val.audio.enable_hrtf", "cs2.audio.perspective_correction", "audio_awareness", 2.6,
+             "Check Perspective Correction for directional sound with your headphones. CS2 handles spatial audio differently from VALORANT's HRTF toggle."),
+    Transfer("texture_filtering", "val.video.anisotropic_filtering", "cs2.video.texture_filtering", "visual_quality", 2.8,
+             "Anisotropic filtering helps preserve angled texture detail. Compare levels while checking rendering cost.",
+             {"2x": "2", "4x": "3", "8x": "4", "16x": "5"}),
+    Transfer("visual_clarity", "val.general.enemy_highlight_color", "cs2.video.boost_player_contrast", "visibility", 2.2,
+             "Boost Player Contrast changes silhouette separation. VALORANT's enemy outline colors have no direct CS2 equivalent."),
+    Transfer("visual_clarity", "val.video.bloom", "cs2.video.boost_player_contrast", "visibility", 1.9,
+             "Check player silhouette readability in CS2. Bloom and Boost Player Contrast serve different rendering functions."),
+    Transfer("crosshair_traits", "val.crosshair.primary_color", "cs2.crosshair.xhair_color_hex", "visibility", 2.3,
+             "Preview a familiar color on your CS2 crosshair. Contrast varies by map and the color system differs."),
+    Transfer("volume", "val.audio.overall_volume", "cs2.audio.master_volume", "comfort", 2.4,
+             "Compare overall loudness by ear. Slider percentages across games do not establish equal loudness."),
+    Transfer("radar", "val.general.minimap_zoom", "cs2.game.radar_map_zoom", "visibility", 2.0,
+             "Compare radar coverage and local detail in each game. Their zoom scales and maps differ."),
+)
+
+PERSONAL_TRANSFER_IDS = {sid for r in TRANSFERS if r.kind in ("sensitivity", "key") for sid in (r.val, r.cs2)}
+KEY_ALIASES = {
+    "Left Mouse Button": "MOUSE1", "Right Mouse Button": "MOUSE2", "Middle Mouse Button": "MOUSE3",
+    "Thumb Mouse Button": "MOUSE4", "Thumb Mouse Button 2": "MOUSE5", "Mouse Wheel Up": "MWHEELUP",
+    "Mouse Wheel Down": "MWHEELDOWN", "Left Shift": "SHIFT", "Right Shift": "RSHIFT",
+    "Left Ctrl": "CTRL", "Right Ctrl": "RCTRL", "Left Alt": "ALT", "Right Alt": "RALT",
+    "Space Bar": "SPACE", "Caps Lock": "CAPSLOCK", "Page Up": "PGUP", "Page Down": "PGDN",
+    "Insert": "INS", "Delete": "DEL", "Up": "UPARROW", "Down": "DOWNARROW",
+    "Left": "LEFTARROW", "Right": "RIGHTARROW", "Tab": "TAB", "Escape": "ESCAPE",
+    "Enter": "ENTER", "Backspace": "BACKSPACE", "Home": "HOME", "End": "END",
+    **{f"Num {i}": f"KP_{i}" for i in range(10)},
+}
+
+
+def keybind_problem(store: Store, game: str, setting_id: str, value: Any, values: dict[str, Any]) -> Optional[str]:
+    if not value:
+        return "Choose a key to keep this control bound."
+    conflicts = [s.exactLabel for s in store.registry.settings(game)
+                 if s.controlType == "keybind" and s.id != setting_id and values_equal(values.get(s.id), value)]
+    if conflicts:
+        return f"{value} is already bound to {', '.join(conflicts)}. Choose a free key or resolve the binding in Settings."
+    if setting_id == "cs2.kbmouse.key_mic" and values.get("cs2.audio.voice_mode") != "1":
+        return "Voice/Microphone Mode must be Push To Talk for this transfer. Review it in Audio."
+    return None
+
+
+def cross_game_opportunities(
+    store: Store, profile: ProfileService, conn: sqlite3.Connection, evidence: dict[str, Any]
+) -> list[dict[str, Any]]:
+    source, target = evidence["sourceGame"], evidence["targetGame"]
+    source_name = "VALORANT" if source == "valorant" else "CS2"
+    targets = evidence["targetSettings"]
+    flat = {sid: row["value"] for sid, row in targets.items()}
+    locks = set(store.locks(conn, target))
+    protected = profile.objective_protections(conn, target)
+    hw = store.hardware(conn)
+    prefs = evidence["confirmedPriorities"]
+    facts = {FACT_SETTING_MAP.get(f["factKey"], {}).get(source): f for f in evidence["confirmedFacts"]}
+    tentative = {p["dimension"] for p in evidence["tentativePatterns"]}
+    result = []
+    for rule in TRANSFERS:
+        src_id, tgt_id = (rule.val, rule.cs2) if source == "valorant" else (rule.cs2, rule.val)
+        obs, tgt = evidence["sourceSettings"].get(src_id), targets.get(tgt_id)
+        if not obs or not tgt:
+            continue
+        fact = facts.get(src_id)
+        if fact:
+            source_setting = store.require_setting(source, src_id)
+            try:
+                fact_value = normalize_value(source_setting, fact["valueText"], strict=True)
+            except ValueError_:
+                fact_value = None
+            if fact_value is None or not values_equal(obs["value"], fact_value):
+                fact = None
+        if not obs["deliberate"] and not fact:
+            continue
+        setting = store.require_setting(target, tgt_id)
+        if availability_problem(store.registry, setting, flat, hw):
+            continue
+        current, original = tgt["value"], obs["value"]
+        value, caveats, problem = None, [], None
+        why = rule.explanation
+        if rule.kind == "sensitivity":
+            conv = convert_hipfire_sensitivity(source, target, original)
+            value = conv.get("convertedValue")
+            caveats = conv["assumptions"] + conv["caveats"]
+            if value is not None:
+                why = f"{why} {conv['formula']}."
+        elif rule.kind == "key":
+            aliases = KEY_ALIASES if source == "valorant" else {v: k for k, v in KEY_ALIASES.items()}
+            value = aliases.get(original, original)
+        elif rule.val_to_cs2:
+            mapping = rule.val_to_cs2 if source == "valorant" else {v: k for k, v in rule.val_to_cs2.items()}
+            value = mapping.get(str(original))
+        if value is not None:
+            try:
+                value = normalize_value(setting, value, strict=True)
+            except ValueError_:
+                value = None
+        if setting.controlType == "keybind" and value is not None:
+            problem = keybind_problem(store, target, tgt_id, value, flat)
+        aligned = value is not None and values_equal(current, value)
+        hint_dimensions = {h.dimension for h in setting.goalHints if any(values_equal(v, value) for v in h.prefer)}
+        conflicts_with_priority = any(
+            (p["direction"] == "deprioritize" and p["dimension"] in hint_dimensions)
+            or (p["direction"] == "prioritize" and p["dimension"] not in hint_dimensions
+                and any(h.dimension == p["dimension"] and any(values_equal(v, current) for v in h.prefer)
+                        for h in setting.goalHints))
+            for p in prefs
+        )
+        if aligned:
+            why += f" Your current {setting.exactLabel} already matches."
+        elif problem:
+            why += f" {problem}"
+        elif tgt["deliberate"]:
+            why += f" You already chose {tgt['display']} here. Compare both before replacing it."
+        elif conflicts_with_priority:
+            why += " Compare this with your saved priorities before replacing your current value."
+        elif tgt_id in locks or tgt_id in protected:
+            why += " Your current protections keep this control unchanged."
+
+        # Accepted suggestions remain observable but do not independently justify another change.
+        can_stage = (
+            value is not None and value != "" and not aligned and not tgt["deliberate"]
+            and (obs["sourceKind"] == "user_manual" or fact) and not conflicts_with_priority
+            and tgt_id not in locks and tgt_id not in protected
+            and (setting.aiProposable or tgt_id in PERSONAL_TRANSFER_IDS)
+            and not availability_problem(store.registry, setting, {**flat, tgt_id: value}, hw)
+        )
+        score = rule.score + (0.35 if can_stage and not problem else 0.0) - (0.5 if aligned else 0)
+        score -= 0.7 if obs["sourceKind"] != "user_manual" else 0
+        score += 0.3 if any(p["direction"] == "prioritize" and p["dimension"] in hint_dimensions for p in prefs) else 0
+        if rule.dimension in tentative:
+            score += 0.15
+        basis = "matches your saved setup fact" if fact else obs["sourceLabel"].lower()
+        based_on = f"{source_name} {obs['label']} is {obs['display']} ({basis})."
+        result.append({
+            "topic": rule.topic, "settingId": tgt_id, "target": tgt,
+            "source": {**obs, "confirmedFactId": fact["id"]} if fact else obs,
+            "targetValue": value, "targetDisplay": display_value(setting, value) if value is not None else None,
+            "dimension": rule.dimension, "why": why, "basedOn": based_on,
+            "tradeoff": " ".join(caveats) or setting.riskOrTradeoffs,
+            "uncertainty": "Based on this setup choice. Review the suggested fit in your current game.",
+            "score": round(score, 3), "canStage": can_stage, "collisionReason": problem, "aligned": aligned,
+        })
+    return sorted(result, key=lambda item: (-item["score"], item["settingId"]))
+
+
+_GAME_TOKEN = r"(?:valorant|cs2|counter[ -]?strike(?:\s*2)?)"
+_TRANSFER_SIGNAL = re.compile(
+    r"\b(?:based on|informed by|carry over|migrat\w*|transfer|stage|queue|mirror|match|replicate|adapt|recreat\w*|switch(?:ing)? from"
+    r"|same (?:setup|settings|preferences)|tak(?:e|ing) (?:my|the).*into account"
+    r"|use (?:my|the).*(?:setup|settings|preferences|config\w*)|consider(?:ing)? (?:my|the|how))\b", re.I
+)
+
+
+def is_personalized_transfer_query(query: str, current_game: str) -> bool:
+    q = query.lower()
+    other_pattern = r"\bvalorant\b" if current_game == "cs2" else r"\b(?:cs2|counter[ -]?strike)\b"
+    if not re.search(other_pattern, q):
+        return False
+    if _TRANSFER_SIGNAL.search(q):
+        return True
+    return bool(re.search(r"\b(?:configure|set up|tune|recommend|suggest)\b", q)
+                and re.search(r"\b(?:setup|configured|settings|preferences)\b", q)
+                and len(re.findall(_GAME_TOKEN, q)) >= 2)

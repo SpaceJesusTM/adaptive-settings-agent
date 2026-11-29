@@ -1,0 +1,260 @@
+{
+  "version": "v1",
+  "tasks": {
+    "A1": {},
+    "A2": {
+      "seeds": {
+        "val.video.material_quality": "high",
+        "val.video.texture_quality": "low",
+        "val.video.detail_quality": "low",
+        "val.video.ui_quality": "low",
+        "val.video.anti_aliasing": "none",
+        "val.video.anisotropic_filtering": "1x",
+        "val.video.bloom": "on",
+        "val.video.cast_shadows": "off"
+      },
+      "criteria": [
+        {
+          "settingId": "val.video.material_quality",
+          "full": [
+            "high"
+          ],
+          "partial": [
+            "med"
+          ]
+        },
+        {
+          "settingId": "val.video.texture_quality",
+          "full": [
+            "high"
+          ],
+          "partial": [
+            "med"
+          ]
+        },
+        {
+          "settingId": "val.video.detail_quality",
+          "full": [
+            "high"
+          ],
+          "partial": [
+            "med"
+          ]
+        },
+        {
+          "settingId": "val.video.ui_quality",
+          "full": [
+            "high"
+          ],
+          "partial": [
+            "med"
+          ]
+        },
+        {
+          "settingId": "val.video.anti_aliasing",
+          "full": [
+            "msaa_4x"
+          ],
+          "partial": [
+            "msaa_2x"
+          ]
+        },
+        {
+          "settingId": "val.video.anisotropic_filtering",
+          "full": [
+            "16x"
+          ],
+          "partial": [
+            "8x"
+          ]
+        },
+        {
+          "settingId": "val.video.bloom",
+          "full": [
+            "on"
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "val.video.cast_shadows",
+          "full": [
+            "on"
+          ],
+          "partial": []
+        }
+      ]
+    },
+    "A3": {
+      "seeds": {
+        "val.general.rotate": "rotate",
+        "val.video.network_rtt": "hide",
+        "val.audio.overall_volume": 80,
+        "val.general.minimap_zoom": 0.9
+      },
+      "criteria": [
+        {
+          "settingId": "val.general.rotate",
+          "full": [
+            "fixed"
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "val.video.network_rtt",
+          "full": [
+            "text"
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "val.audio.overall_volume",
+          "full": [
+            60
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "val.general.minimap_zoom",
+          "full": [
+            0.7
+          ],
+          "partial": []
+        }
+      ]
+    },
+    "A4": {
+      "recoverySettingId": "val.audio.overall_volume"
+    },
+    "B1": {},
+    "B2": {
+      "seeds": {
+        "cs2.video.msaa": "8",
+        "cs2.video.global_shadow_quality": "2",
+        "cs2.video.model_texture_detail": "0",
+        "cs2.video.shader_detail": "0",
+        "cs2.video.particle_detail": "3",
+        "cs2.video.ambient_occlusion": "3",
+        "cs2.video.vsync": "1",
+        "cs2.video.nvidia_reflex": "0",
+        "cs2.video.dynamic_shadows": "1",
+        "cs2.video.boost_player_contrast": "1",
+        "cs2.video.fps_max": 400,
+        "cs2.video.texture_filtering": "3",
+        "cs2.video.parallax_occlusion": "1",
+        "cs2.video.hdr": "-1",
+        "cs2.video.fsr": "0"
+      },
+      "criteria": [
+        {
+          "settingId": "cs2.video.msaa",
+          "full": [
+            "0",
+            "cmaa2",
+            "2"
+          ],
+          "partial": [
+            "4"
+          ]
+        },
+        {
+          "settingId": "cs2.video.global_shadow_quality",
+          "full": [
+            "0"
+          ],
+          "partial": [
+            "1"
+          ]
+        },
+        {
+          "settingId": "cs2.video.model_texture_detail",
+          "full": [
+            "0",
+            "1"
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "cs2.video.shader_detail",
+          "full": [
+            "0"
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "cs2.video.particle_detail",
+          "full": [
+            "0"
+          ],
+          "partial": [
+            "1"
+          ]
+        },
+        {
+          "settingId": "cs2.video.ambient_occlusion",
+          "full": [
+            "0"
+          ],
+          "partial": [
+            "2"
+          ]
+        },
+        {
+          "settingId": "cs2.video.vsync",
+          "full": [
+            "0"
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "cs2.video.nvidia_reflex",
+          "full": [
+            "1",
+            "2"
+          ],
+          "partial": []
+        }
+      ]
+    },
+    "B3": {
+      "seeds": {
+        "cs2.game.radar_rotating": "0",
+        "cs2.game.telemetry_ping": "0",
+        "cs2.audio.master_volume": 0.8,
+        "cs2.video.hud_edge_x": 1.0
+      },
+      "criteria": [
+        {
+          "settingId": "cs2.game.radar_rotating",
+          "full": [
+            "1"
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "cs2.game.telemetry_ping",
+          "full": [
+            "2"
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "cs2.audio.master_volume",
+          "full": [
+            0.4
+          ],
+          "partial": []
+        },
+        {
+          "settingId": "cs2.video.hud_edge_x",
+          "full": [
+            0.85
+          ],
+          "partial": []
+        }
+      ]
+    },
+    "B4": {
+      "recoverySettingId": "cs2.audio.master_volume"
+    }
+  }
+}

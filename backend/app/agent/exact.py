@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+
+from ..catalog.schema import Setting
 
 from ..domain.db import loads
 from ..domain.profile import ProfileService
@@ -11,35 +14,62 @@ from .schemas import AssistantDraft, DraftExplanation, DraftRecommendation
 
 _ALIASES = {
     "valorant": {
+        "minimap": "val.general.rotate",
+        "minimap orientation": "val.general.rotate",
         "minimap rotation": "val.general.rotate",
         "volume": "val.audio.overall_volume",
     },
     "cs2": {
+        "radar rotation": "cs2.game.radar_rotating",
         "rotating radar": "cs2.game.radar_rotating",
         "volume": "cs2.audio.master_volume",
         "horizontal hud edge position": "cs2.video.hud_edge_x",
         "horizontal hud edge": "cs2.video.hud_edge_x",
+        "vertical hud edge position": "cs2.video.hud_edge_y",
+        "vertical hud edge": "cs2.video.hud_edge_y",
     },
 }
-_COMMAND = re.compile(r"^(?:please\s+)?(?:set|change|adjust|switch|put)\s+(.+?)\s+(?:to|at)\s+(.+)$", re.I)
-_TOGGLE = re.compile(r"^(?:please\s+)?(enable|disable|turn on|turn off)\s+(.+)$", re.I)
+_COMMAND = re.compile(r"^(?:set|change|adjust|switch|put|display|show)\s+(.+?)\s+(?:to|at|as)\s+(.+)$", re.I)
+_TOGGLE = re.compile(r"^(enable|disable|turn on|turn off)\s+(.+)$", re.I)
+_TOGGLE_TRAILING = re.compile(r"^(?:turn|switch) (.+?) (on|off)$", re.I)
 _RESTORE = re.compile(
-    r"^(?:please\s+)?restore\s+(?:the |my )?(.+?)\s+to\s+(?:what it was before|its previous value)"
-    r"(?:\s+(?:those|the|that|my)\s+changes?)?(?:[, ]+(?:but\s+)?keep everything else(?: unchanged)?)?$",
+    r"^(?:restore|revert|reset)\s+(?:the |my )?(.+?)\s+to\s+(?:what it was before|its previous value)"
+    r"(?:\s+(?:those|the|that|my)\s+(?:edits?|changes?))?$", re.I,
+)
+_RESTORE_INFORMAL = re.compile(
+    r"^put\s+(.+?)\s+back\s+(?:to its previous value|where it was before(?: i touched it| those (?:edits|changes))?)$",
     re.I,
 )
 _TEMPORAL = r"(?:tonight|today|this (?:session|evening|match)|now|right now)"
-_TEMPORAL_PREFIX = re.compile(rf"^(?:just\s+)?(?:for\s+)?{_TEMPORAL}(?:\s+only)?[,]\s*", re.I)
+_TEMPORAL_PREFIX = re.compile(rf"^(?:just\s+)?(?:for\s+)?{_TEMPORAL}(?:\s+only)?$", re.I)
 _TEMPORAL_SUFFIX = re.compile(rf"\s+(?:just\s+)?(?:for\s+)?{_TEMPORAL}(?:\s+only)?$", re.I)
-_POLITE = re.compile(r"^(?:could|can|would) you\s+", re.I)
-_RESTORE_INFORMAL = re.compile(
-    r"^put\s+(.+?)\s+back\s+(?:to its previous value|where it was before(?: i touched it| those (?:edits|changes))?)"
-    r"(?:[.?!, ]+keep (?:the other (?:edit|change)|everything else)(?: unchanged)?)?$", re.I,
+_PREFIX = re.compile(r"^(?:(?:and|but|then|also|please)\s+|(?:could|can|would) you\s+)+", re.I)
+_PRESERVE_REST = re.compile(
+    r"(?:keep|leave|preserve) (?:everything else|the rest|all other settings|the other (?:edit|change))"
+    r"(?: (?:unchanged|alone|as (?:it is|they are)|the same))?"
+    r"|(?:don['’]t|do not) (?:touch|change|adjust|modify) (?:anything else|the rest|any other settings)",
+    re.I,
 )
-_SPLIT = re.compile(r"\s*;\s*|(?:[,.]\s+|(?:,?\s+)and\s+)(?=(?:please\s+)?(?:set|change|adjust|switch|enable|disable|turn on|turn off)\b)", re.I)
+_CLAUSE_START = (
+    r"set|change|adjust|switch|put|display|show|enable|disable|turn|restore|revert|reset"
+    r"|keep|leave|preserve|don['’]t|do not|explain|tell me|remember"
+)
+_SPLIT = re.compile(
+    rf"[;!?\n]+|(?<!\w)\(\d+\)\s*|\.(?=\s|$)|,(?=\s|$)|"
+    rf"\s+(?:and|but|then)\s+(?=(?:(?:and|then|please)\s+)*(?:{_CLAUSE_START})\b)", re.I,
+)
+_VALUE_CONTRAST = re.compile(r"\s+(?:rather than|instead of)\s+.+$", re.I)
+_EXTRA_REQUEST = re.compile(r"\b(?:and|then|but|also)\s+\w+\s+\w+", re.I)
 
 
-def _setting(store, game: str, term: str):
+@dataclass(frozen=True)
+class ExactAction:
+    setting_id: str
+    value: str = ""
+    operation: str = "set"
+
+
+def exact_setting(store, game: str, term: str):
     name = re.sub(r"^(?:the|my)\s+|\s+settings?$", "", term.strip().lower())
     alias = _ALIASES[game].get(name)
     if alias:
@@ -48,42 +78,128 @@ def _setting(store, game: str, term: str):
     return matches[0] if len(matches) == 1 else None
 
 
+def exact_alias_ids(game: str, text: str) -> set[str]:
+    return {
+        sid for alias, sid in _ALIASES[game].items()
+        if alias != "volume" and re.search(rf"(?<!\w){re.escape(alias)}(?!\w)", text, re.I)
+    }
+
+
 def _previous_value(store, conn, game: str, setting, current):
     row = conn.execute(
         "SELECT e.old_value_json, e.new_value_json FROM change_events e "
         "JOIN change_batches b ON b.id = e.batch_id "
         "WHERE e.game = ? AND e.setting_id = ? AND b.session_id = ? "
-        "AND b.source != 'reset' AND b.undone_by_batch_id IS NULL "
+        "AND b.source NOT IN ('reset', 'system', 'study_fixture') AND b.undone_by_batch_id IS NULL "
         "ORDER BY b.created_at DESC, b.rowid DESC, e.rowid DESC LIMIT 1",
         (game, setting.id, store.session(conn)["sessionId"]),
     ).fetchone()
     return loads(row["old_value_json"]) if row and values_equal(loads(row["new_value_json"]), current) else None
 
 
-def exact_draft(store, game: str, message: str) -> AssistantDraft | None:
-    """Only claim the turn when every clause identifies a unique setting and literal value."""
-    text = _POLITE.sub("", _TEMPORAL_PREFIX.sub("", message.strip().rstrip(".!?")))
-    restore = _RESTORE.fullmatch(text) or _RESTORE_INFORMAL.fullmatch(text)
-    requested = {}
-    if restore:
-        setting = _setting(store, game, restore[1])
-        if setting is None:
-            return None
-        requested[setting.id] = (setting, "", False)
-    else:
-        for clause in _SPLIT.split(text):
-            command = _COMMAND.fullmatch(clause)
-            toggle = _TOGGLE.fullmatch(clause)
-            if not command and not toggle:
-                return None
-            term = command[1] if command else _TEMPORAL_SUFFIX.sub("", toggle[2])
-            setting = _setting(store, game, term)
-            if setting is None or setting.id in requested:
-                return None
-            raw = _TEMPORAL_SUFFIX.sub("", command[2]) if command else toggle[1].lower()
-            raw = re.sub(r"(?<=\d)\s+percent$", "%", raw, flags=re.I)
-            requested[setting.id] = (setting, raw, toggle is not None)
+def preservation_clause(text: str) -> bool:
+    return bool(_PRESERVE_REST.fullmatch(_PREFIX.sub("", text.strip(" .,!"))))
 
+
+def preserves_other_settings(message: str) -> bool:
+    return any(preservation_clause(part) for part in _SPLIT.split(message))
+
+
+def exact_actions(store, game: str, message: str) -> tuple[list[ExactAction], list[str]]:
+    """Return catalogue-grounded commands and clauses that still need interpretation."""
+    actions = []
+    unresolved = []
+    for part in _SPLIT.split(message.strip()):
+        clause = _PREFIX.sub("", part.strip(" ,")).strip()
+        if (
+            not clause or clause.lower() in {"and", "then", "and then", "please", "thanks", "thank you"}
+            or preservation_clause(clause) or _TEMPORAL_PREFIX.fullmatch(clause)
+        ):
+            continue
+        clause = _TEMPORAL_SUFFIX.sub("", clause)
+        restore = _RESTORE.fullmatch(clause) or _RESTORE_INFORMAL.fullmatch(clause)
+        command = _COMMAND.fullmatch(clause)
+        toggle = _TOGGLE.fullmatch(clause)
+        trailing = _TOGGLE_TRAILING.fullmatch(clause)
+        term = restore[1] if restore else command[1] if command else toggle[2] if toggle else trailing[1] if trailing else ""
+        setting = exact_setting(store, game, term) if term else None
+        if setting is None:
+            # Named exclusions are independently verified by the same validator as broader turns.
+            if not protected_setting_ids(store, game, clause) or not re.match(
+                r"^(?:keep|leave|preserve|don['’]t|do not)\b", clause, re.I
+            ):
+                unresolved.append(clause)
+            continue
+        raw = command[2] if command else toggle[1].lower() if toggle else f"turn {trailing[2].lower()}" if trailing else ""
+        if command and (contrast := _VALUE_CONTRAST.search(raw)):
+            if re.search(r"[,;]|\b(?:and|then|but)\b", contrast[0], re.I):
+                unresolved.append(clause)
+                continue
+            raw = raw[:contrast.start()]
+        if command and (_EXTRA_REQUEST.search(raw) or len(raw) > 80):
+            unresolved.append(clause)
+            continue
+        actions.append(ExactAction(setting.id, raw, "restore" if restore else "toggle" if toggle or trailing else "set"))
+    return actions, unresolved
+
+
+def exact_draft(store, game: str, message: str, *, allow_partial: bool = False) -> AssistantDraft | None:
+    actions, unresolved = exact_actions(store, game, message)
+    if not actions or (unresolved and not allow_partial):
+        return None
+    draft = resolve_exact_actions(store, game, message, actions)
+    if unresolved:
+        unknown = " ".join(f"“{clause}”" for clause in unresolved)
+        draft.reply = f"Offline rules could only identify the catalogue commands below. I could not interpret {unknown}. {draft.reply}"
+    return draft
+
+
+def _literal_value(setting: Setting, action: ExactAction):
+    raw = action.value
+    if action.operation == "toggle":
+        labels = {"on", "enabled", "yes"} if raw in ("enable", "turn on") else {"off", "disabled", "no"}
+        opts = [o for o in (setting.validOptions or []) if o.label.lower() in labels]
+        if len(opts) != 1:
+            raise ValueError_(f"Which option should I use for {setting.exactLabel}?")
+        raw = opts[0].value
+    raw = re.sub(r"(?<=\d)\s+percent$", "%", raw, flags=re.I)
+    raw = re.sub(r"(?<=\d)\s+%$", "%", raw)
+    if raw.endswith("%") and setting.controlType == "slider" and setting.max == 1 and setting.display != "percent":
+        if setting.unit != "%" and re.fullmatch(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)%", raw):
+            raw = str(float(raw[:-1]) / 100)
+    if setting.id == "val.general.rotate" and raw.lower() in {"rotating", "rotate with me"}:
+        raw = "rotate"
+    return normalize_value(setting, raw, strict=True)
+
+
+def equivalent_value_quote(setting: Setting, clause: str, raw: str) -> str:
+    """Allow model-normalized values only when a unique literal in the clause has that value."""
+    if setting.controlType == "slider":
+        options = re.findall(
+            r"(?<![\w.])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:%|percent\b))?(?!\w|\.\d)", clause, re.I,
+        )
+    else:
+        options = [
+            option.label for option in setting.validOptions or []
+            if re.search(rf"(?<!\w){re.escape(option.label)}(?!\w)", clause, re.I)
+        ]
+    if len(options) != 1:
+        return ""
+    try:
+        target = _literal_value(setting, ExactAction(setting.id, raw))
+        actual = _literal_value(setting, ExactAction(setting.id, options[0]))
+    except ValueError_:
+        return ""
+    return options[0] if values_equal(target, actual) else ""
+
+
+def resolve_exact_actions(
+    store, game: str, message: str, actions: list[ExactAction], *, extra_protected: set[str] | None = None,
+) -> AssistantDraft:
+    """Use live catalogue, committed values and history to resolve explicit operations."""
+    requested: dict[str, list[ExactAction]] = {}
+    for action in actions:
+        requested.setdefault(action.setting_id, []).append(action)
     recs = []
     explanations = []
     manual_steps = []
@@ -93,37 +209,37 @@ def exact_draft(store, game: str, message: str) -> AssistantDraft | None:
         hardware = store.hardware(conn)
         locked = set(store.locks(conn, game))
         protected = protected_setting_ids(store, game, message) | ProfileService(store).objective_protections(conn, game)
-        for setting, raw, toggle in requested.values():
-            current = values.get(setting.id)
-            if restore:
-                value = _previous_value(store, conn, game, setting, current)
-                if value is None:
-                    return AssistantDraft(intent="clarify", reply=f"I could not verify an earlier value for {setting.exactLabel}.",
-                                          navigate_to=setting.id)
-            else:
-                if toggle:
-                    labels = {"on", "enabled", "yes"} if raw in ("enable", "turn on") else {"off", "disabled", "no"}
-                    opts = [o for o in (setting.validOptions or []) if o.label.lower() in labels]
-                    if len(opts) != 1:
-                        return None
-                    raw = opts[0].value
-                if raw.endswith("%") and setting.controlType == "slider" and setting.max == 1 and setting.display != "percent":
-                    if setting.unit == "%":
-                        return None
-                    if setting.id == "cs2.audio.master_volume" and re.fullmatch(r"\d+(?:\.\d+)?%", raw):
-                        raw = str(float(raw[:-1]) / 100)
-                try:
-                    value = normalize_value(setting, raw, strict=True)
-                except ValueError_ as exc:
-                    if not re.fullmatch(r"[\w+ .%/-]{1,40}", raw):
-                        return None
-                    return AssistantDraft(intent="clarify", reply=str(exc), navigate_to=setting.id)
+        protected.update(extra_protected or ())
+        questions = []
+        for setting_id, commands in requested.items():
+            setting = store.require_setting(game, setting_id)
+            current = values.get(setting_id)
+            restore = commands[0].operation == "restore"
+            try:
+                if len({c.operation == "restore" for c in commands}) > 1:
+                    raise ValueError_(f"Which instruction should I follow for {setting.exactLabel}? You requested both a restore and a new value.")
+                if restore:
+                    value = _previous_value(store, conn, game, setting, current)
+                    if value is None:
+                        raise ValueError_(f"I could not verify an earlier value for {setting.exactLabel}.")
+                    value = normalize_value(setting, value, strict=True)
+                else:
+                    targets = [_literal_value(setting, action) for action in commands]
+                    value = targets[0]
+                    if any(not values_equal(value, target) for target in targets[1:]):
+                        raise ValueError_(f"Which value should I use for {setting.exactLabel}? You requested different values.")
+            except ValueError_ as exc:
+                guidance = str(exc)
+                questions.append(guidance)
+                manual_steps.append(guidance)
+                explanations.append(DraftExplanation(setting_id=setting.id, explanation=guidance))
+                continue
             shown = display_value(setting, value)
             problem = availability_problem(store.registry, setting, {**values, setting.id: value}, hardware)
             if values_equal(current, value):
                 guidance = f"{setting.exactLabel} is already {shown}."
             elif setting.id in protected:
-                guidance = f"Your current goal keeps {setting.exactLabel} unchanged. To change it, edit it directly or clear the goal first."
+                guidance = f"{setting.exactLabel} is protected by your instructions to keep it unchanged."
             elif setting.id in locked:
                 guidance = f"{setting.exactLabel} is locked for assistant changes."
             elif problem:
@@ -149,7 +265,7 @@ def exact_draft(store, game: str, message: str) -> AssistantDraft | None:
     if recs:
         manual_steps.insert(0, "Check the requested values in Changes before applying.")
     return AssistantDraft(
-        intent="recommend" if recs else "navigate",
+        intent="recommend" if recs else "clarify" if questions else "navigate",
         reply=" ".join(manual_steps),
         recommendations=recs,
         explanations=explanations,

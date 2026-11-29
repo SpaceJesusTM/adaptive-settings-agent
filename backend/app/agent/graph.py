@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from dataclasses import replace
 from typing import Any, Callable, Optional, TypedDict
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -25,9 +26,12 @@ from ..domain.cross_game import compare_cross_game, parse_cross_game_direction
 from ..domain.planner import build_coverage_audit
 from ..domain.profile import ProfileService
 from ..domain.store import Store
+from .exact import exact_actions, preserves_other_settings, resolve_exact_actions
+from .explain import named_controls
 from .intent import (
     extract_sensitivity_number,
     is_cross_game_query,
+    is_speculative,
 )
 from .prompts import (
     compose_batch_messages,
@@ -41,8 +45,8 @@ from .prompts import (
 from .schemas import AssistantDraft, BatchDraft, DraftRecommendation
 from .scope import ScopePlan
 from .objective import Objective, objective_takes_precedence, prepare_objective, quoted_as_example
-from .decisions import apply_interpretation, interpret, numbered_clauses, select_candidates, should_interpret
-from .tools import MAX_TOOL_RESULT_CHARS, ToolContext, langchain_tools, run_tool, search_settings
+from .decisions import apply_interpretation, interpret, model_exact_actions, numbered_clauses, select_candidates
+from .tools import MAX_TOOL_RESULT_CHARS, ToolContext, langchain_tools, options_text, run_tool, search_settings
 from .telemetry import TurnTelemetry
 from .validate import needs_repair, validate_draft
 
@@ -90,6 +94,7 @@ class TurnState(TypedDict, total=False):
     cross_game_data: Optional[dict[str, Any]]
     needs_plan: bool
     started_mono: float
+    partial_exact: AssistantDraft | None
 
 
 def _to_lc(messages: list[tuple[str, str]]) -> list[BaseMessage]:
@@ -153,49 +158,85 @@ def build_turn_graph(
         finally:
             conn.close()
         clarified = None
-        if quoted_as_example(state["message"]):
-            clarified = AssistantDraft(intent="other", reply="This reads as a quoted example. Tell me which settings goal you want to try.")
-        elif reasoning_mode == "semantic" and should_interpret(store, state["game"], state["message"], objective, scope_plan):
+        partial_exact = None
+        parsed = None
+        message, game = state["message"], state["game"]
+        direct_actions, unresolved_clauses = exact_actions(store, game, message)
+
+        def candidates_for(query: str) -> set[str]:
+            return {s.id for s in named_controls(store, game, query)} | {
+                hit["id"] for hit in search_settings(ctx, query, limit=4)["results"]
+            }
+
+        if quoted_as_example(message) or is_speculative(message):
+            clarified = AssistantDraft(intent="clarify", reply="Tell me which settings goal you want to try.")
+        elif reasoning_mode == "semantic":
             progress("Interpreting your goal and constraints")
             semantic_started = time.perf_counter()
-            clauses = numbered_clauses(state["message"])
-            try:
-                query = re.split(r"\b(?:without\s+(?:changing|touching|adjusting)|leave|keep)\b",
-                                 objective.text or state["message"], maxsplit=1, flags=re.I)[0]
-                menu_entries = []
-                for hit in search_settings(ctx, query, limit=8)["results"]:
-                    if hit["id"] in protected:
-                        continue
-                    setting = store.registry.setting(state["game"], hit["id"])
-                    menu_entries.append({"name": setting.exactLabel, "function": setting.description[:140]})
-                    if len(menu_entries) == 4:
-                        break
-                parsed = await interpret(compose_model, measured, state["game"], state["message"],
-                                         recent_conversation(store, state["game"], exchanges=1), menu_entries, clauses,
-                                         min(45.0, deadline_s * 0.36))
-            except Exception:
-                parsed = None
-            if parsed is not None:
-                before = objective
-                objective, scope_plan, protected, clarified = apply_interpretation(
-                    store, state["game"], state["message"], objective, scope_plan, protected, parsed, clauses,
-                )
-                measured.calls[-1]["decision"] = {
-                    "action": parsed.action, "dimensions": parsed.dimensions,
-                    "objectiveGrounded": parsed.objective_clause in clauses,
-                    "requestGrounded": parsed.request_clause in clauses,
-                    "objectiveChanged": before.text != objective.text or before.dimensions != objective.dimensions,
-                }
-                if objective != before and objective.explicit:
-                    conn = store.connect()
-                    try:
-                        weights = profile.dimension_weights(conn, state["game"], include_objective=False)
-                        profile.prioritize_objective(weights, scope_plan.inferred_dimensions, objective.text,
-                                                     takes_precedence=objective_takes_precedence(objective.text))
-                        protected.update(profile.objective_protections(conn, state["game"]))
-                    finally:
-                        conn.close()
+            clauses = numbered_clauses(message)
+            candidate_ids = list(dict.fromkeys(
+                [a.setting_id for a in direct_actions]
+                + [s.id for s in named_controls(store, game, message)]
+                + [hit["id"] for part in list(clauses.values())[:12] for hit in search_settings(ctx, part, limit=3)["results"]]
+            ))[:30]
+            menu_entries = [
+                {"id": s.id, "name": s.exactLabel, "allowed": options_text(s)}
+                for sid in candidate_ids if (s := store.registry.setting(game, sid)) is not None
+            ]
+            parsed = await interpret(
+                compose_model, measured, game, message, recent_conversation(store, game, exchanges=1),
+                menu_entries, clauses, min(100.0, deadline_s * 0.65),
+            )
             measured.phase("interpretation", semantic_started)
+            if parsed is None:
+                raise ValueError("The model returned an invalid interpretation.")
+            before = objective
+            objective, scope_plan, protected, clarified = apply_interpretation(
+                store, game, message, objective, scope_plan, protected, parsed, clauses,
+            )
+            if parsed.action == "exact" or direct_actions:
+                actions, unverified = model_exact_actions(store, game, message, parsed, clauses, candidate_ids, candidates_for)
+                clarified = (
+                    resolve_exact_actions(store, game, message, actions, extra_protected=protected)
+                    if actions else AssistantDraft(intent="clarify", reply="Which in-game control and value should I use?")
+                )
+                if unverified or parsed.missing_information or parsed.question:
+                    clarified.clarifying_question = parsed.question or "Could you confirm the remaining setting names and target values?"
+                if not actions and not clarified.clarifying_question:
+                    clarified.clarifying_question = "Which value would you like for each setting?"
+                count = len(clarified.recommendations)
+                scope_plan = ScopePlan("focused" if count else "explain_only", count, bool(count),
+                                       False, False, "Explicit catalogue operations.", [])
+                objective = Objective("", [], None, False, False)
+            elif objective != before and objective.explicit:
+                conn = store.connect()
+                try:
+                    weights = profile.dimension_weights(conn, game, include_objective=False)
+                    profile.prioritize_objective(weights, scope_plan.inferred_dimensions, objective.text,
+                                                 takes_precedence=objective_takes_precedence(objective.text))
+                finally:
+                    conn.close()
+            if scope_plan.setting_domain == "graphics" and scope_plan.inferred_dimensions:
+                weights = {d: w for d, w in weights.items() if d in scope_plan.inferred_dimensions or w["weight"] < 0}
+            measured.calls[-1]["decision"] = {
+                "action": parsed.action, "dimensions": objective.dimensions, "strength": objective.strength,
+                "scope": scope_plan.setting_domain, "settingIds": [a.control_id for a in parsed.actions if a.control_id in candidate_ids],
+                "sourceGame": parsed.source_game, "targetGame": parsed.target_game,
+                "objectiveGrounded": parsed.objective_clause in clauses, "requestGrounded": parsed.request_clause in clauses,
+            }
+        elif direct_actions and unresolved_clauses:
+            partial_exact = resolve_exact_actions(store, game, message, direct_actions)
+            count = len(partial_exact.recommendations)
+            scope_plan = ScopePlan("focused" if count else "explain_only", count, bool(count), False, False,
+                                   "Explicit catalogue operations within a mixed request.", [])
+            objective = Objective("", [], None, False, False)
+        if not direct_actions and preserves_other_settings(message) and not (
+            parsed and parsed.action == "exact" and clarified is not None
+        ):
+            scope_plan = replace(scope_plan, scope="explain_only", max_recs=0, auto_stage=False, inferred_dimensions=[])
+            objective = Objective("", [], None, False, False)
+            if parsed is not None and clarified is None:
+                clarified = AssistantDraft(intent="clarify", reply="Which setting and exact value would you like to change?")
         conn = store.connect()
         try:
             audit = build_coverage_audit(
@@ -212,6 +253,23 @@ def build_turn_graph(
         finally:
             conn.close()
 
+        if (parsed is not None and parsed.action == "recommend" and clarified is None
+                and scope_plan.auto_stage and not scope_plan.single_setting_hint and not objective.explanation
+                and not is_cross_game_query(message)):
+            rows = audit["candidates"][:scope_plan.max_recs]
+            clarified = AssistantDraft(
+                intent="recommend",
+                reply=f"Prepared {len(rows)} catalogue-backed changes for review." if rows
+                else "I found no additional eligible changes for this goal.",
+                recommendations=[DraftRecommendation(
+                    setting_id=row["settingId"], proposed_value=str(row["targetValue"]),
+                    why_for_goal=row["why"], tradeoff_note=row["tradeoff"],
+                    goal_dimension=row["dimension"], confidence="medium",
+                ) for row in rows],
+                knowns_and_unknowns="Actual frame rate and latency depend on your PC and the scene."
+                if "performance" in scope_plan.inferred_dimensions else None,
+            )
+
         t0 = time.perf_counter()
         searched = search_settings(ctx, state["message"], limit=6)["results"]
         trace.append({
@@ -225,6 +283,9 @@ def build_turn_graph(
         cross_game_data = None
         if is_cross_game_query(state["message"]):
             src_g, tgt_g, _ = parse_cross_game_direction(state["message"], state["game"])
+            if parsed and parsed.source_game and parsed.target_game == game and parsed.source_game != game:
+                if re.search(rf"\b{parsed.source_game}\b", message, re.I):
+                    src_g, tgt_g = parsed.source_game, game
             conn_cg = store.connect()
             try:
                 cross_game_data = compare_cross_game(
@@ -295,6 +356,7 @@ def build_turn_graph(
             "objective": objective,
             "protected": protected,
             "clarified": clarified,
+            "partial_exact": partial_exact,
             "weights": weights,
             "audit": audit,
             "context": context,
@@ -518,6 +580,12 @@ def build_turn_graph(
         started = time.perf_counter()
         progress("Checking suggestions against the catalogue, locks and allowed values")
         draft = state.get("draft")
+        if draft is not None and (exact := state.get("partial_exact")) is not None:
+            question = draft.clarifying_question or (draft.reply if draft.intent == "clarify" else None)
+            draft = exact.model_copy(update={
+                "clarifying_question": question or "Could you clarify the remaining part of the request?",
+                "explanations": [*exact.explanations, *draft.explanations],
+            })
         scope_plan: ScopePlan = state["scope_plan"]
         audit = state["audit"]
         validated = (

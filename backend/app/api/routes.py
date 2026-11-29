@@ -11,18 +11,55 @@ from ..agent.health import describe_status, probe_ollama, reset_cache
 from ..catalog.schema import DIMENSION_LABELS
 from ..domain.cross_game import compare_cross_game
 from ..domain.db import write_tx
-from ..domain.errors import Conflict, Invalid
+from ..domain.errors import Conflict, Invalid, NotFound
 from ..domain.observations import build_observed_summary
 from ..domain.profile import CONTEXT_EVENTS, PERSONAL_FACT_TYPES
 from ..domain.scenarios import export_state, import_state, list_scenarios, reset, write_backup
 from ..domain.store import Change
 from ..services import Services
+from ..study.workspaces import WORKSPACE_HEADER, actor_for, require_experimenter
 
 router = APIRouter(prefix="/api")
 
 
 def svc(request: Request) -> Services:
-    return request.app.state.services
+    workspace_id = request.headers.get(WORKSPACE_HEADER)
+    if not workspace_id:
+        return request.app.state.services
+    manager = request.app.state.workspaces
+    services = getattr(request.state, "workspace_services", None)
+    return services if services is not None else manager.services(manager.workspace(workspace_id))
+
+
+def attempt_workspace(request: Request):
+    workspace = getattr(request.state, "study_workspace", None)
+    return workspace if workspace and workspace.attempt_id else None
+
+
+def require_study_game(request: Request, game: str) -> None:
+    workspace = attempt_workspace(request)
+    if workspace and game != workspace.game:
+        raise Conflict("The game is fixed for this attempt.", code="study_workspace_fixed")
+
+
+def require_history_access(request: Request, services: Services, *, legacy_adaptive: bool = False) -> None:
+    if request.headers.get(WORKSPACE_HEADER):
+        if actor_for(request) != "experimenter":
+            require_adaptive(services)
+    elif legacy_adaptive:
+        require_adaptive(services)
+
+
+def require_workspace_batch(request: Request, services: Services, batch_id: str) -> None:
+    workspace = attempt_workspace(request)
+    if workspace:
+        conn = services.store.connect()
+        try:
+            batch = conn.execute("SELECT game FROM change_batches WHERE id = ?", (batch_id,)).fetchone()
+        finally:
+            conn.close()
+        if batch is None or batch["game"] != workspace.game:
+            raise NotFound("Unknown history entry")
 
 
 def require_adaptive(s: Services) -> None:
@@ -138,6 +175,10 @@ class PersonalFactIn(BaseModel):
     note: Optional[str] = Field(default=None, max_length=200)
 
 
+class DiscoverStageIn(BaseModel):
+    cardId: str = Field(min_length=1, max_length=200)
+
+
 class DiscoverCheckIn(BaseModel):
     checkId: str = Field(min_length=1, max_length=80)
 
@@ -196,6 +237,14 @@ def get_session(request: Request) -> dict[str, Any]:
 @router.put("/session")
 def put_session(body: SessionUpdate, request: Request) -> dict[str, Any]:
     s = svc(request)
+    workspace = attempt_workspace(request)
+    if workspace:
+        if body.selectedGame:
+            require_study_game(request, body.selectedGame)
+        if body.condition and body.condition != workspace.condition:
+            raise Conflict("The condition is fixed for this attempt.", code="study_workspace_fixed")
+        if body.adaptationEnabled is not None or body.aiMode is not None:
+            require_experimenter(request)
     conn = s.store.connect()
     try:
         return s.store.update_session(conn, **body.model_dump(exclude_none=True))
@@ -227,6 +276,15 @@ def game_state(game: str, request: Request) -> dict[str, Any]:
     s.store.require_game(game)
     conn = s.store.connect()
     try:
+        workspace = attempt_workspace(request)
+        if workspace and game != workspace.game and actor_for(request) != "experimenter":
+            values = {setting.id: {"value": setting.sampleInitialValue, "revision": 0}
+                      for setting in s.registry.settings(game) if setting.controlType != "preset"}
+            for setting in s.registry.settings(game):
+                if setting.controlType == "preset":
+                    values[setting.id] = {"value": s.store.derive_preset(setting, values), "revision": 0, "derived": True}
+            return {"game": game, "gameRevision": 0, "values": values, "pins": [], "locks": [],
+                    "pendingProposalIds": [], "hardware": s.store.hardware(conn)}
         pending = [r["id"] for r in conn.execute("SELECT id FROM proposals WHERE game = ? AND status = 'pending' ORDER BY created_at",
                                                   (game,))]
         return {"game": game, "gameRevision": s.store.game_revision(conn, game), "values": s.store.values(conn, game),
@@ -295,12 +353,17 @@ def change_batch(game: str, body: BatchIn, request: Request) -> dict[str, Any]:
 
 @router.get("/games/{game}/history")
 def history(game: str, request: Request, limit: int = Query(default=100, ge=1, le=500)) -> list[dict[str, Any]]:
-    return svc(request).store.history(game, limit)
+    s = svc(request)
+    if attempt_workspace(request):
+        require_history_access(request, s)
+    return s.relevant_now.history(game, limit)
 
 
 @router.post("/history/{batch_id}/undo")
 def undo(batch_id: str, body: UndoIn, request: Request) -> dict[str, Any]:
     s = svc(request)
+    require_history_access(request, s)
+    require_workspace_batch(request, s, batch_id)
     res = s.store.undo_batch(batch_id, client_request_id=body.clientRequestId)
     _sync_discover_event(s, res.get("game"), "undo")
     return res
@@ -309,7 +372,8 @@ def undo(batch_id: str, body: UndoIn, request: Request) -> dict[str, Any]:
 @router.post("/history/{batch_id}/restage")
 def restage_history(batch_id: str, request: Request) -> dict[str, Any]:
     s = svc(request)
-    require_adaptive(s)
+    require_history_access(request, s, legacy_adaptive=True)
+    require_workspace_batch(request, s, batch_id)
     return s.proposals.restage_from_batch(batch_id)
 
 
@@ -331,6 +395,9 @@ def lock(game: str, setting_id: str, body: FlagIn, request: Request) -> dict[str
 
 @router.get("/valorant/crosshair/profiles")
 def list_crosshair_profiles(request: Request) -> list[dict[str, Any]]:
+    workspace = attempt_workspace(request)
+    if workspace and workspace.game != "valorant" and actor_for(request) != "experimenter":
+        return []
     return svc(request).crosshair.list()
 
 
@@ -361,6 +428,9 @@ def delete_crosshair_profile(profile_id: str, request: Request) -> dict[str, Any
 
 @router.get("/valorant/crosshair/profiles/{profile_id}/export")
 def export_crosshair_profile(profile_id: str, request: Request) -> dict[str, Any]:
+    workspace = attempt_workspace(request)
+    if workspace and workspace.game != "valorant" and actor_for(request) != "experimenter":
+        raise NotFound("Unknown crosshair profile")
     return svc(request).crosshair.export_code(profile_id)
 
 
@@ -374,6 +444,7 @@ def list_proposals(game: str, request: Request, status: Optional[str] = None) ->
 @router.post("/proposals")
 def create_proposal(body: ProposalIn, request: Request) -> dict[str, Any]:
     s = svc(request)
+    require_study_game(request, body.game)
     require_adaptive(s)
     return s.proposals.create(
         body.game,
@@ -417,13 +488,18 @@ def apply_proposal(proposal_id: str, body: ApplyIn, request: Request) -> dict[st
 
 @router.post("/proposals/{proposal_id}/reject")
 def reject_proposal(proposal_id: str, body: RejectIn, request: Request) -> dict[str, Any]:
-    return svc(request).proposals.reject(proposal_id, body.itemIds, body.reason)
+    s = svc(request)
+    result = s.proposals.reject(proposal_id, body.itemIds, body.reason)
+    if body.reason == "unstage" and (result.get("plan") or {}).get("discoverCard"):
+        _sync_discover_event(s, result["game"], "followup")
+    return result
 
 
 # ----------------------------------------------------------------------------------- assistant
 
 @router.post("/chat", status_code=202)
 async def chat(body: ChatIn, request: Request) -> dict[str, Any]:
+    require_study_game(request, body.game)
     return await svc(request).runner.start(
         body.game,
         body.message,
@@ -476,6 +552,9 @@ def relevant_now(game: str, request: Request) -> dict[str, Any]:
         conn.close()
     if not enabled:
         return {"game": game, "items": [], "disabled": True, "updateAvailable": False}
+    attempt = getattr(request.state, "study_attempt", None)
+    if attempt is not None and attempt["status"] != "in_progress":
+        return s.relevant_now.get(game)
     return s.relevant_now.ensure_first_visit(game)
 
 
@@ -502,6 +581,14 @@ def relevant_now_check(game: str, body: DiscoverCheckIn, request: Request) -> di
     return s.relevant_now.mark_checked(game, body.checkId)
 
 
+@router.post("/games/{game}/relevant-now/stage")
+def relevant_now_stage(game: str, body: DiscoverStageIn, request: Request) -> dict[str, Any]:
+    s = svc(request)
+    s.store.require_game(game)
+    require_adaptive(s)
+    return s.proposals.stage_discover(game, body.cardId, s.relevant_now)
+
+
 @router.post("/games/{game}/relevant-now/onboarding/revisit")
 def relevant_now_revisit_onboarding(game: str, request: Request) -> dict[str, Any]:
     s = svc(request)
@@ -520,6 +607,10 @@ def cross_game_compare(
     targetGame: Optional[Literal["valorant", "cs2"]] = None,
 ) -> dict[str, Any]:
     s = svc(request)
+    if attempt_workspace(request):
+        require_study_game(request, game)
+        if actor_for(request) != "experimenter":
+            require_adaptive(s)
     conn = s.store.connect()
     try:
         return compare_cross_game(
@@ -544,6 +635,7 @@ def context_event_types() -> list[dict[str, Any]]:
 @router.post("/context-events")
 def set_context_event(body: ContextEventIn, request: Request) -> dict[str, Any]:
     s = svc(request)
+    require_study_game(request, body.game)
     require_adaptive(s)
     conn = s.store.connect()
     try:
@@ -559,6 +651,10 @@ def set_context_event(body: ContextEventIn, request: Request) -> dict[str, Any]:
 @router.get("/profile")
 def profile(request: Request, game: Optional[Literal["valorant", "cs2"]] = None) -> dict[str, Any]:
     s = svc(request)
+    if attempt_workspace(request) and actor_for(request) != "experimenter":
+        require_adaptive(s)
+        if game:
+            require_study_game(request, game)
     conn = s.store.connect()
     try:
         active_game = game or s.store.session(conn).get("selectedGame", "valorant")

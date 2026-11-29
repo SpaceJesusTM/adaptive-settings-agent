@@ -1,0 +1,22 @@
+{
+  "description": "Synthetic developer walkthrough reconstructed from implementation brief section 6.1.",
+  "events": [
+    ["val.general.sensitivity_aim", 0.35, 0.337],
+    ["val.general.sensitivity_aim", 0.337, 0.4],
+    ["val.general.enemy_highlight_color", "red", "yellow_deuteranopia"],
+    ["val.controls.key_team_ptt", "V", "B"],
+    ["val.controls.key_ping", "Z", "X"],
+    ["val.crosshair.primary_color", "white", "cyan"],
+    ["val.video.material_quality", "high", "low"],
+    ["val.video.texture_quality", "high", "med"],
+    ["val.video.vsync", "on", "off"],
+    ["val.video.anti_aliasing", "msaa_4x", "msaa_2x"],
+    ["val.video.bloom", "on", "off"],
+    ["val.audio.enable_hrtf", "off", "on"],
+    ["val.audio.overall_volume", 80, 65],
+    ["val.general.minimap_zoom", 0.9, 0.8],
+    ["val.general.minimap_zoom", 0.8, 0.9],
+    ["val.video.anisotropic_filtering", "8x", "16x"],
+    ["val.video.anisotropic_filtering", "16x", "8x"]
+  ]
+}

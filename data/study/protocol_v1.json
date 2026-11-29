@@ -1,0 +1,122 @@
+{
+  "version": "v1",
+  "tasks": [
+    {
+      "taskId": "A1",
+      "order": 1,
+      "name": "Personal setup",
+      "instruction": "Imagine you have just installed VALORANT. Configure the game as you normally would before playing your first match. Make any changes you personally consider important, and tell me when you are satisfied.",
+      "game": "valorant",
+      "condition": "baseline",
+      "capSeconds": 420,
+      "kind": "personal",
+      "scenario": "default",
+      "dependency": null
+    },
+    {
+      "taskId": "A2",
+      "order": 2,
+      "name": "Graphics for casual play",
+      "instruction": "Imagine you are playing casually and want the game to look as visually detailed and polished as possible, including richer lighting effects. You are willing to sacrifice some FPS for better image quality. Configure the graphics settings accordingly, but keep your personal controls, crosshair, audio settings, resolution and aspect ratio unchanged.",
+      "game": "valorant",
+      "condition": "baseline",
+      "capSeconds": 300,
+      "kind": "goal",
+      "scenario": "default",
+      "dependency": {
+        "taskId": "A1",
+        "rule": "values"
+      }
+    },
+    {
+      "taskId": "A3",
+      "order": 3,
+      "name": "Specific settings",
+      "instruction": "Make the following four changes while keeping the rest of your configuration unchanged: (1) set the minimap to Fixed rather than rotating; (2) display Network RTT as Text Only; (3) set Overall Volume to 60%; (4) set Minimap Zoom to 0.7. Tell me when all four are complete.",
+      "game": "valorant",
+      "condition": "baseline",
+      "capSeconds": 240,
+      "kind": "exact",
+      "scenario": "default",
+      "dependency": {
+        "taskId": "A2",
+        "rule": "values"
+      }
+    },
+    {
+      "taskId": "A4",
+      "order": 4,
+      "name": "Volume recovery",
+      "instruction": "Restore the overall volume to its value immediately before the specific-settings task while leaving your other changes in place.",
+      "game": "valorant",
+      "condition": "baseline",
+      "capSeconds": 60,
+      "kind": "recovery",
+      "scenario": "default",
+      "dependency": {
+        "taskId": "A3",
+        "rule": "volume_history"
+      }
+    },
+    {
+      "taskId": "B1",
+      "order": 5,
+      "name": "Personal setup",
+      "instruction": "Imagine you have now installed Counter-Strike 2. Configure it to suit your preferences before playing your first match. Try the available AI assistant to help you if useful; you can also use the normal settings menus. Tell me when you are satisfied.",
+      "game": "cs2",
+      "condition": "adaptive",
+      "capSeconds": 420,
+      "kind": "personal",
+      "scenario": "default",
+      "dependency": {
+        "taskId": "A1",
+        "rule": "cross_game_manual"
+      }
+    },
+    {
+      "taskId": "B2",
+      "order": 6,
+      "name": "Graphics for competitive play",
+      "instruction": "Imagine you are playing competitively and want the highest practical frame rate and responsive gameplay while keeping enemies clearly visible. Configure the graphics and frame-pacing settings accordingly, but keep your personal controls, crosshair, audio settings, resolution and aspect ratio unchanged.",
+      "game": "cs2",
+      "condition": "adaptive",
+      "capSeconds": 300,
+      "kind": "goal",
+      "scenario": "default",
+      "dependency": {
+        "taskId": "B1",
+        "rule": "values"
+      }
+    },
+    {
+      "taskId": "B3",
+      "order": 7,
+      "name": "Specific settings",
+      "instruction": "Make the following four changes while keeping the rest of your configuration unchanged: (1) enable rotating radar; (2) set Show ping to Always; (3) set Master Volume to 40%; (4) set the horizontal HUD Edge Position to 0.85. Tell me when all four are complete.",
+      "game": "cs2",
+      "condition": "adaptive",
+      "capSeconds": 240,
+      "kind": "exact",
+      "scenario": "default",
+      "dependency": {
+        "taskId": "B2",
+        "rule": "values"
+      }
+    },
+    {
+      "taskId": "B4",
+      "order": 8,
+      "name": "Volume recovery",
+      "instruction": "Restore the master volume to its value immediately before the specific-settings task while leaving your other changes in place.",
+      "game": "cs2",
+      "condition": "adaptive",
+      "capSeconds": 60,
+      "kind": "recovery",
+      "scenario": "default",
+      "dependency": {
+        "taskId": "B3",
+        "rule": "volume_history"
+      }
+    }
+  ]
+}

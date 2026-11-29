@@ -10,7 +10,8 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Optional
 
-from ..agent.scope import ScopePlan
+from ..agent.objective import extreme_goal_hint
+from ..agent.scope import ScopePlan, scope_allows_setting
 from ..catalog.schema import DIMENSION_LABELS, Setting
 from ..domain.profile import ProfileService
 from ..domain.store import Store
@@ -117,10 +118,16 @@ def build_coverage_audit(
             },
         )
         cat_bucket["evaluated"] += 1
+        if not scope_allows_setting(scope_plan, s):
+            not_relevant_count += 1
+            continue
         current = values.get(s.id)
 
         # Check whether this setting relates to any positive goal dimension (via hints or tags).
         relevant_hints = [h for h in s.goalHints if h.dimension in positive]
+        endpoint = extreme_goal_hint(s, scope_plan.objective_strength)
+        if endpoint is not None and endpoint.dimension in positive:
+            relevant_hints = [endpoint, *(h for h in relevant_hints if h.dimension != endpoint.dimension)]
         relevant_tags = [t for t in s.goalTags if t in positive]
         top_dim, top_dim_label, top_why = _goal_why_for(s, positive)
 

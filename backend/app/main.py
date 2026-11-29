@@ -19,6 +19,9 @@ from .api.routes import router
 from .config import PROJECT_ROOT, get_settings
 from .domain.errors import DomainError
 from .services import Services, build_services
+from .study.audit import StudyAuditMiddleware
+from .study.routes import router as study_router
+from .study.workspaces import WorkspaceManager
 
 
 def create_app(services: Optional[Services] = None) -> FastAPI:
@@ -26,11 +29,13 @@ def create_app(services: Optional[Services] = None) -> FastAPI:
     async def lifespan(app: FastAPI):
         if getattr(app.state, "services", None) is None:
             app.state.services = build_services()
+        app.state.workspaces = WorkspaceManager(app.state.services)
         yield
 
     app = FastAPI(title="CSC2524 Adaptive Settings Prototype", version=__version__, lifespan=lifespan)
     app.state.services = services
     settings = services.settings if services else get_settings()
+    app.add_middleware(StudyAuditMiddleware)
     app.add_middleware(CORSMiddleware, allow_origins=settings.cors_origins, allow_methods=["*"], allow_headers=["*"])
 
     @app.exception_handler(DomainError)
@@ -38,6 +43,7 @@ def create_app(services: Optional[Services] = None) -> FastAPI:
         return JSONResponse(status_code=exc.status_code, content=exc.to_dict())
 
     app.include_router(router)
+    app.include_router(study_router)
 
     dist = PROJECT_ROOT / "frontend" / "dist"
     if dist.is_dir() and (dist / "index.html").is_file():

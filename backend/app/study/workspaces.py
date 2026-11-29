@@ -1,0 +1,407 @@
+"""Workspace resolution, lifecycle and dependency selection."""
+from __future__ import annotations
+
+import asyncio
+import subprocess
+from contextlib import closing
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from threading import RLock
+
+from ..domain.db import dumps, loads, new_id, write_tx
+from ..domain.errors import Conflict, DomainError, Invalid, NotFound
+from ..domain.scenarios import load_scenario
+from ..domain.store import DEFAULT_HARDWARE
+from ..services import Services, build_services
+from . import repository
+from .fixtures import (MANUAL_SOURCES, RECOVERY_SOURCES, capture, changes_between, initialize,
+                       load_definitions)
+from .repository import StudyRepository, record_event, stamp, unpack_snapshot
+from .scoring import score_attempt
+
+WORKSPACE_HEADER = "X-GamePlan-Workspace"
+ACTOR_HEADER = "X-GamePlan-Actor"
+WINDOW_HEADER = "X-GamePlan-Client-Window"
+OPEN = {"prepared", "in_progress"}
+PUBLIC_TASK_FIELDS = ("taskId", "order", "name", "instruction", "game", "capSeconds", "kind")
+
+
+class ExperimenterRequired(DomainError):
+    status_code = 403
+    code = "experimenter_required"
+
+
+def actor_for(request):
+    return "experimenter" if request.headers.get(ACTOR_HEADER) == "experimenter" else "participant"
+
+
+def require_experimenter(request):
+    if actor_for(request) != "experimenter":
+        raise ExperimenterRequired("This endpoint is available in experimenter mode.")
+
+
+@dataclass(frozen=True)
+class Workspace:
+    study_id: str
+    attempt_id: str | None = None
+    task_id: str | None = None
+    game: str | None = None
+    condition: str | None = None
+
+    @property
+    def id(self):
+        return self.attempt_id or f"free:{self.study_id}"
+
+    @classmethod
+    def from_attempt(cls, row):
+        return cls(row["study_id"], row["attempt_id"], row["task_id"], row["game"], row["condition"])
+
+
+class WorkspaceManager:
+    def __init__(self, default: Services):
+        self.default = default
+        self.root = default.settings.db_path.parent / "studies"
+        self.repo = StudyRepository(self.root / "study.db")
+        self.protocol, self.rubric = load_definitions(default.settings.project_root, default.registry)
+        self.tasks = {task["taskId"]: task for task in self.protocol["tasks"]}
+        self._cache: dict[str, Services] = {}
+        self._cache_lock = RLock()
+        self._locks: dict[str, asyncio.Lock] = {}
+
+    def lock(self, workspace):
+        return self._locks.setdefault(workspace.study_id, asyncio.Lock())
+
+    def study(self, study_id):
+        row = self.repo.row("SELECT * FROM studies WHERE study_id = ?", (study_id,))
+        if row is None:
+            raise NotFound("Unknown study")
+        return row
+
+    def attempt(self, attempt_id):
+        row = self.repo.row("SELECT * FROM attempts WHERE attempt_id = ?", (attempt_id,))
+        if row is None:
+            raise NotFound("Unknown attempt")
+        return row
+
+    def workspace(self, workspace_id):
+        if workspace_id.startswith("free:"):
+            study_id = workspace_id.removeprefix("free:")
+            self.study(study_id)
+            return Workspace(study_id)
+        return Workspace.from_attempt(self.attempt(workspace_id))
+
+    def services(self, workspace=None, *, initialize_db=False):
+        if workspace is None:
+            return self.default
+        with self._cache_lock:
+            if workspace.id in self._cache:
+                return self._cache[workspace.id]
+            name = f"{workspace.attempt_id}.db" if workspace.attempt_id else "study-free.db"
+            db_path = self.root / workspace.study_id / name
+            if workspace.attempt_id and not initialize_db and not db_path.is_file():
+                raise Conflict("The attempt database is missing.", code="workspace_database_missing")
+            default = self.default
+            settings = replace(default.settings, db_path=db_path, backup_dir=db_path.parent / "backups")
+            services = build_services(settings, registry=default.registry, model_factory=default.runner.model_factory,
+                                      seed=workspace.attempt_id is None)
+            if not initialize_db:
+                self._cache[workspace.id] = services
+            return services
+
+    def task(self, task_id):
+        if task_id not in self.tasks:
+            raise NotFound("Unknown task")
+        return self.tasks[task_id]
+
+    def public_protocol(self):
+        return {"version": self.protocol["version"], "tasks": [
+            {key: task[key] for key in PUBLIC_TASK_FIELDS} for task in self.tasks.values()
+        ]}
+
+    def manifest(self):
+        settings = self.default.settings
+        try:
+            commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=settings.project_root, check=True,
+                                    capture_output=True, text=True, timeout=3).stdout.strip() or "unknown"
+        except (OSError, subprocess.SubprocessError):
+            commit = "unknown"
+        scenarios = {task["scenario"] for task in self.tasks.values()}
+        return {"protocolVersion": self.protocol["version"], "rubricVersion": self.rubric["version"],
+                "gitCommit": commit, "modelTag": settings.ollama_model or None,
+                "AGENT_REASONING_MODE": settings.agent_reasoning_mode,
+                "AGENT_DISCOVERY_POLICY": settings.agent_discovery_policy,
+                "storeChatHistory": settings.store_chat_history,
+                "scenarios": {s: {"simulatedHardware": {**DEFAULT_HARDWARE, **load_scenario(settings.scenario_dir, s).get("hardware", {})}}
+                              for s in sorted(scenarios)}}
+
+    def create_study(self, participant_id, notes):
+        study_id = new_id("study")
+        at = stamp()
+        manifest = self.manifest()
+        workspace = Workspace(study_id)
+        with self.repo.connect(write=True) as conn:
+            conn.execute("INSERT INTO studies VALUES (?,?,?,?,?)",
+                         (study_id, participant_id, self.protocol["version"], at, dumps(manifest)))
+            record_event(conn, workspace, event_type="study_created", actor="experimenter", source="lifecycle", ts=at)
+        if notes:
+            self.add_note(study_id, None, None, "note", notes)
+        return self.study_view(study_id, experimenter=True)
+
+    async def expire_study(self, study_id):
+        for attempt in self.repo.rows(
+            "SELECT * FROM attempts WHERE study_id = ? AND status = 'in_progress' AND deadline_at <= ? ORDER BY rowid",
+            (study_id, stamp()),
+        ):
+            await self.expire(Workspace.from_attempt(attempt))
+
+    def study_view(self, study_id, *, experimenter=False):
+        study = self.study(study_id)
+        view = dict(studyId=study_id, participantId=study["participant_id"], protocolVersion=study["protocol_version"],
+                    createdAt=study["created_at"], freeWorkspaceId=f"free:{study_id}", tasks=[])
+        attempts = self.repo.rows("SELECT * FROM attempts WHERE study_id = ? ORDER BY rowid", (study_id,))
+        for task in self.tasks.values():
+            matching = [a for a in attempts if a["task_id"] == task["taskId"]]
+            views = [self.attempt_view(a, experimenter=experimenter) for a in matching]
+            view["tasks"].append(dict(taskId=task["taskId"], order=task["order"], name=task["name"],
+                                      status=matching[-1]["status"] if matching else "not_started", attempts=views,
+                                      currentAttemptId=matching[-1]["attempt_id"] if matching else None))
+        return view
+
+    @staticmethod
+    def attempt_view(attempt, *, experimenter=False, dependency=False):
+        view = dict(attemptId=attempt["attempt_id"], studyId=attempt["study_id"], taskId=attempt["task_id"],
+                    workspaceId=attempt["attempt_id"], game=attempt["game"], status=attempt["status"],
+                    startedAt=attempt["started_at"], deadlineAt=attempt["deadline_at"], finishedAt=attempt["finished_at"],
+                    serverNow=stamp(), finishReason=attempt["finish_reason"])
+        if experimenter:
+            view["condition"] = attempt["condition"]
+        if dependency:
+            raw = loads(attempt["dependency_json"])
+            view["dependency"] = {key: raw[key] for key in ("status", "sourceAttemptIds")}
+        return view
+
+    def _dependency(self, study_id, task, rules, override):
+        rule = task["dependency"]
+        dependency = {"status": "not_required", "sourceAttemptIds": [], "sourceSnapshotIds": [],
+                      "copiedEvents": []}
+        if rule is None:
+            if override:
+                raise Invalid("This task has no prerequisite to override.")
+            return dependency, {}, []
+        prereq = rule["taskId"]
+        dependency.update(rule=rule["rule"], requiredTaskId=prereq)
+        where = "SELECT * FROM attempts WHERE study_id = ? AND task_id = ? AND status = 'completed'"
+        if override and override != "default":
+            source = self.repo.row(where + " AND attempt_id = ?", (study_id, prereq, override))
+        else:
+            source = self.repo.row(where + " ORDER BY rowid DESC LIMIT 1", (study_id, prereq))
+        source_id = source["attempt_id"] if source else None
+        snapshots = self.repo.snapshots(source_id) if source else {}
+        final = snapshots.get("final")
+        initial = snapshots.get("initial")
+        if override == "default":
+            dependency.update(status="overridden", reason="experimenter_selected_default")
+            return dependency, {}, []
+        events = []
+        if initial and final and rule["rule"] != "values":
+            with closing(self.services(Workspace.from_attempt(source)).store.connect()) as conn:
+                events = changes_between(conn, initial["changeRowId"], final["changeRowId"])
+            events = [e for e in events if e["game"] == source["game"]]
+        if not initial or not final:
+            reason = "completed_prerequisite_unavailable"
+        elif rule["rule"] == "volume_history":
+            sid = rules["recoverySettingId"]
+            events = [e for e in events if e["setting_id"] == sid and e["source"] in RECOVERY_SOURCES]
+            reason = None if events else "volume_change_unavailable"
+            if events:
+                dependency["recoveryTarget"] = initial["values"][sid]
+        else:
+            reason = None
+        if reason:
+            raise Conflict("The prerequisite evidence is unavailable.", code="dependency_missing",
+                           details={"status": "dependency_missing", "reason": reason})
+        dependency.update(status="resolved", sourceAttemptIds=[source_id], sourceSnapshotIds=[final["snapshotId"]])
+        if override:
+            dependency["override"] = "experimenter_selected_attempt"
+        if rule["rule"] == "cross_game_manual":
+            actors = self.change_actors(source_id)
+            events = [e for e in events if e["source"] in MANUAL_SOURCES and actors.get(e["id"]) == "participant"]
+        return dependency, {source["game"]: final["values"]}, events
+
+    def change_actors(self, attempt_id):
+        return {
+            event_id: row["actor"]
+            for row in self.repo.rows(
+                "SELECT actor, payload_json FROM study_events WHERE attempt_id = ? AND source = 'api' ORDER BY seq",
+                (attempt_id,),
+            )
+            for event_id in loads(row["payload_json"]).get("changeEventIds", [])
+        }
+
+    async def prepare(self, study_id, task_id, *, reason, override, actor):
+        task = self.task(task_id)
+        rules = self.rubric["tasks"][task_id]
+        if override and actor != "experimenter":
+            raise ExperimenterRequired("Selecting a prerequisite override requires experimenter mode.")
+        current = self.repo.row(
+            "SELECT * FROM attempts WHERE study_id = ? AND task_id = ? ORDER BY rowid DESC LIMIT 1", (study_id, task_id)
+        )
+        if current and not reason:
+            if override:
+                raise Invalid("An override on an existing task attempt requires a restart reason.")
+            return current
+        if current and actor != "experimenter":
+            raise ExperimenterRequired("Restarting a task requires experimenter mode.")
+        if (current and current["status"] == "prepared" and current["restart_reason"] == reason
+                and loads(current["dependency_json"]).get("requestedOverride") == override):
+            return current
+
+        dependency, carried, history = self._dependency(study_id, task, rules, override)
+        if override:
+            dependency["requestedOverride"] = override
+        workspace = Workspace(study_id, new_id("attempt"), task_id, task["game"], task["condition"])
+        services = self.services(workspace, initialize_db=True)
+        at = stamp()
+        values, cursor, copied = initialize(services, task, rules, carried, history, at)
+        dependency["copiedEvents"] = copied
+        if current and current["status"] in OPEN:
+            await self.finish(Workspace.from_attempt(current), "abandoned", "experimenter", None)
+        with self.repo.connect(write=True) as conn:
+            conn.execute(
+                "INSERT INTO attempts(attempt_id, study_id, task_id, game, condition, status, created_at, restart_reason, "
+                "created_by, dependency_json) VALUES (?,?,?,?,?,'prepared',?,?,?,?)",
+                (workspace.id, study_id, task_id, task["game"], task["condition"], at, reason, actor, dumps(dependency)),
+            )
+            snapshot_id = new_id("snap")
+            conn.execute("INSERT INTO snapshots VALUES (?,?,'initial',?,?,?,'[]')",
+                         (snapshot_id, workspace.id, at, dumps(values), cursor))
+            record_event(conn, workspace, event_type="attempt_prepared", actor=actor, source="lifecycle", ts=at,
+                         payload={"restartReason": reason, "replacesAttemptId": current["attempt_id"] if current else None})
+            record_event(conn, workspace, event_type="fixture_initialized", actor="system", source="study_fixture", ts=at,
+                         payload={"initialSnapshotId": snapshot_id, "dependency": dependency,
+                                  "seededSettingIds": list(rules.get("seeds", {})), "scenario": task["scenario"]})
+            if override:
+                record_event(conn, workspace, event_type="dependency_override", actor=actor, source="lifecycle",
+                             payload={"reason": reason, "override": override})
+        with self._cache_lock:
+            self._cache[workspace.id] = services
+        return self.attempt(workspace.id)
+
+    async def expire(self, workspace):
+        if workspace.attempt_id is None:
+            return None
+        attempt = self.attempt(workspace.id)
+        if attempt["status"] == "in_progress" and stamp() >= attempt["deadline_at"]:
+            return await self.finish(workspace, "cap", "system", None)
+        return attempt
+
+    async def start(self, workspace, actor, client_window_id):
+        attempt = await self.expire(workspace)
+        if attempt["status"] != "prepared":
+            return attempt
+        now = repository.clock()
+        started = stamp(now)
+        deadline = stamp(now + timedelta(seconds=self.task(workspace.task_id)["capSeconds"]))
+        with self.repo.connect(write=True) as conn:
+            conn.execute("UPDATE attempts SET status='in_progress', started_at=?, deadline_at=? WHERE attempt_id=?",
+                         (started, deadline, workspace.id))
+            record_event(conn, workspace, event_type="attempt_started", actor=actor, source="lifecycle", ts=started,
+                         client_window_id=client_window_id, payload={"deadlineAt": deadline})
+        return self.attempt(workspace.id)
+
+    async def finish(self, workspace, reason, actor, client_window_id):
+        attempt = self.attempt(workspace.id)
+        if attempt["status"] not in OPEN:
+            return attempt
+        now = stamp()
+        if attempt["deadline_at"] is not None and now >= attempt["deadline_at"]:
+            status, reason, at = "timed_out", "cap", attempt["deadline_at"]
+        elif reason == "cap":
+            raise Conflict("The attempt deadline has not elapsed.", code="attempt_cap_not_elapsed")
+        elif reason in {"abandoned", "experimenter_stop"}:
+            status, at = "abandoned", now
+        elif attempt["status"] != "in_progress":
+            raise Conflict("Start the attempt before finishing it.", code="attempt_not_active")
+        else:
+            status, at = "completed", now
+
+        services = self.services(workspace)
+        values, cursor, drafts = capture(services.store, workspace.game, finish_at=at)
+        initial = self.repo.snapshots(workspace.id)["initial"]
+        with closing(services.store.connect()) as conn:
+            changes = changes_between(conn, initial["changeRowId"], cursor)
+            runs = conn.execute("SELECT id FROM agent_runs WHERE status = 'running' ORDER BY rowid").fetchall()
+        actors = self.change_actors(workspace.id)
+        score = score_attempt(
+            self.task(workspace.task_id), self.rubric["tasks"][workspace.task_id], initial["values"], values,
+            [{**event, "actor": actors.get(event["id"])} for event in changes if event["game"] == workspace.game],
+            services.registry, loads(attempt["dependency_json"]),
+        )
+        final_id = new_id("snap")
+        with self.repo.connect(write=True) as conn:
+            conn.execute("UPDATE attempts SET status=?, finished_at=?, finish_reason=? WHERE attempt_id=?",
+                         (status, at, reason, workspace.id))
+            conn.execute("INSERT INTO snapshots VALUES (?,?,'final',?,?,?,?)",
+                         (final_id, workspace.id, at, dumps(values), cursor, dumps(drafts)))
+            conn.execute("INSERT INTO scores VALUES (?,?,?)", (workspace.id, self.rubric["version"], dumps(score)))
+            record_event(conn, workspace, event_type="attempt_finished", actor=actor, source="lifecycle",
+                         client_window_id=client_window_id,
+                         payload={"status": status, "reason": reason, "finishedAt": at, "finalSnapshotId": final_id})
+
+        for run in runs:
+            run_id = run["id"]
+            outcome = await services.runner.cancel(run_id)
+            if outcome["status"] == "running":
+                # A server restart or a task cancelled before its coroutine first ran can leave a DB row running.
+                with closing(services.store.connect()) as conn, write_tx(conn):
+                    conn.execute("UPDATE agent_runs SET status='cancelled', finished_at=?, error=? "
+                                 "WHERE id=? AND status='running'", (stamp(), "Cancelled at task end", run_id))
+                outcome = services.runner.status(run_id)
+            with self.repo.connect(write=True) as conn:
+                record_event(conn, workspace, event_type="ai_run_cancelled_at_task_end", actor="system",
+                             source="lifecycle", correlation_id=run_id,
+                             payload={"runId": run_id, "status": outcome["status"]})
+        return self.attempt(workspace.id)
+
+    def detail(self, workspace):
+        row = self.repo.row("SELECT * FROM scores WHERE attempt_id = ?", (workspace.id,))
+        snapshots = self.repo.snapshots(workspace.id)
+        event_count = self.repo.row("SELECT COUNT(*) FROM study_events WHERE attempt_id = ?", (workspace.id,))[0]
+        return {"initialSnapshot": snapshots.get("initial"), "finalSnapshot": snapshots.get("final"),
+                "score": loads(row["score_json"]) if row else None, "eventsCount": event_count,
+                "dependency": loads(self.attempt(workspace.id)["dependency_json"])}
+
+    def _record_workspace(self, study_id, task_id, attempt_id):
+        self.study(study_id)
+        if task_id:
+            self.task(task_id)
+        if attempt_id:
+            workspace = self.workspace(attempt_id)
+            if workspace.study_id != study_id or workspace.attempt_id is None or (
+                task_id and workspace.task_id != task_id
+            ):
+                raise Invalid("The attempt must belong to the specified study and task.")
+            return workspace
+        return Workspace(study_id, task_id=task_id)
+
+    def add_note(self, study_id, task_id, attempt_id, kind, text):
+        workspace = self._record_workspace(study_id, task_id, attempt_id)
+        note = dict(noteId=new_id("note"), studyId=study_id, taskId=workspace.task_id, attemptId=attempt_id,
+                    createdAt=stamp(), kind=kind, text=text)
+        with self.repo.connect(write=True) as conn:
+            conn.execute("INSERT INTO notes VALUES (?,?,?,?,?,?,?)", tuple(note.values()))
+            record_event(conn, workspace, event_type=kind, actor="experimenter", source="note",
+                         correlation_id=note["noteId"])
+        return note
+
+    def add_assessment(self, study_id, task_id, attempt_id, instrument, responses, actor):
+        workspace = self._record_workspace(study_id, task_id, attempt_id)
+        assessment = dict(assessmentId=new_id("assessment"), studyId=study_id, taskId=workspace.task_id,
+                          attemptId=attempt_id, createdAt=stamp(), actor=actor, instrument=instrument,
+                          responses=responses)
+        with self.repo.connect(write=True) as conn:
+            conn.execute("INSERT INTO assessments VALUES (?,?,?,?,?,?,?,?)",
+                         (*tuple(assessment.values())[:-1], dumps(responses)))
+            record_event(conn, workspace, event_type="assessment_recorded", actor=actor, source="assessment",
+                         correlation_id=assessment["assessmentId"], payload={"instrument": instrument})
+        return assessment

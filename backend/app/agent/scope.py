@@ -18,6 +18,27 @@ ScopeKind = Literal[
     "full_game_setup",
 ]
 
+ObjectiveStrength = Literal["ordinary", "competitive", "max_fps", "max_fidelity", "balanced"]
+
+
+_GRAPHICS_SCOPE_RE = re.compile(
+    r"\b(?:graphics|video|rendering|frame[- ]pacing)(?:[ -](?:settings|options|tuning|quality))?\b", re.I,
+)
+_OTHER_SCOPE_RE = re.compile(
+    r"\b(?:also|include|and)\s+(?:the\s+)?(?:radar|minimap|hud|audio|controls|keybinds|voice chat)\b", re.I,
+)
+
+
+def graphics_scope(text: str) -> bool:
+    return bool(_GRAPHICS_SCOPE_RE.search(text) and not _OTHER_SCOPE_RE.search(text) and not _FULL_SETUP_RE.search(text))
+
+
+def scope_allows_setting(scope: ScopePlan, setting) -> bool:
+    if scope.setting_domain != "graphics":
+        return True
+    return setting.tabId == "video" and setting.subtabId not in {"stats", "hud_edge"} and setting.controlType != "preset"
+
+
 DEFAULT_COMPETITIVE_DIMS = [
     "performance",
     "input_latency",
@@ -85,6 +106,8 @@ class ScopePlan:
     inferred_dimensions: list[str]
     explicit_override: Optional[str] = None
     single_setting_hint: bool = False
+    setting_domain: Literal["all", "graphics"] = "all"
+    objective_strength: ObjectiveStrength = "ordinary"
 
     def to_meta(self) -> dict[str, object]:
         return {
@@ -96,6 +119,8 @@ class ScopePlan:
             "inferredDimensions": list(self.inferred_dimensions),
             "explicitOverride": self.explicit_override,
             "singleSettingHint": self.single_setting_hint,
+            "settingDomain": self.setting_domain,
+            "objectiveStrength": self.objective_strength,
         }
 
 

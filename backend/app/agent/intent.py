@@ -6,7 +6,7 @@ import re
 from typing import Optional
 
 DIMENSION_KEYWORDS: dict[str, list[str]] = {
-    "performance": ["fps", "frame rate", "framerate", "steadier frame rate", "frames", "frame drop", "stutter", "choppy", "smooth", "smoother",
+    "performance": ["fps", "frame pacing", "frame-pacing", "frame rate", "framerate", "steadier frame rate", "frames", "frame drop", "stutter", "choppy", "smooth", "smoother",
                     "performance", "lag spike", "low-end", "laptop", "drops", "dips", "runs badly", "slow pc"],
     "input_latency": ["input lag", "input delay", "latency", "lower latency", "delay", "responsive", "responsiveness", "low lag",
                       "reaction", "competitive edge"],

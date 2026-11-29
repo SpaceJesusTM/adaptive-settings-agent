@@ -4,6 +4,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
+from ..catalog.schema import GoalHint, Setting
+from .scope import ObjectiveStrength, graphics_scope
 from .intent import detect_dimensions, detect_explicit_memory, is_goal_statement, is_speculative
 
 _SPLIT = re.compile(
@@ -35,12 +37,85 @@ _PROTECT = re.compile(
     r"(?:unchanged|as (?:it|they) (?:is|are)|exactly as (?:it|they) (?:is|are)|the same|alone)\b"
     r"|\b(?:i (?:want|need) to keep|keep) (?P<shadows>(?:my |the )?(?:global |dynamic )?shadows)\s+because\b"
     r"|\b(?:(?:don['’]t|do not|never)\s+(?:change|touch|adjust|modify)|"
-    r"without\s+(?:changing|touching|adjusting|modifying))\s+(?P<avoid>[^.!?;]{1,110})"
-    r"|\b(?P<only>(?:only\s+(?:change|adjust|configure|touch)|configure)\s+(?:the\s+)?"
-    r"(?:graphics|video)(?: and frame[- ]pacing)?(?:\s+settings)?)\b",
+    r"without\s+(?:changing|touching|adjusting|modifying))\s+(?P<avoid>[^.!?;]{1,110})",
     re.I,
 )
 _END_PROTECTION = re.compile(r",?\s+(?:and |also )?(?:explain|tell me|remember|but|then)\b", re.I)
+
+
+_INTENSIFIER = r"(?:max(?:imum)?|highest|most|best possible|as (?:high|much|many) as (?:possible|i can))"
+_FRAME_RATE = r"(?:fps|frame[ -]?rates?|frames(?: per second)?)"
+_FIDELITY = r"(?:visual (?:quality|fidelity)|graphics(?: quality)?|image quality|rendering quality|fidelity)"
+_MAX_FPS = re.compile(
+    rf"\b{_INTENSIFIER}\s+{_FRAME_RATE}\b|\bmaximi[sz]e\s+(?:the\s+)?{_FRAME_RATE}\b"
+    rf"|\b{_FRAME_RATE}\b[^.!?;]{{0,36}}\b(?:at all costs|above all else|as (?:high|much) as possible)\b"
+    rf"|\bas many\s+{_FRAME_RATE}\b[^.!?;]{{0,25}}\bas possible\b", re.I,
+)
+_MAX_FIDELITY = re.compile(
+    rf"\b{_INTENSIFIER}\s+{_FIDELITY}\b|\bmaximi[sz]e\s+(?:the\s+)?{_FIDELITY}\b"
+    rf"|\b(?:highest|ultra) settings\b[^.!?;]{{0,30}}(?:quality|fidelity|graphics)"
+    rf"|\b{_FIDELITY}\b[^.!?;]{{0,40}}\b(?:at all costs|as high as possible)\b", re.I,
+)
+_BALANCE = re.compile(r"\b(?:balanc(?:e|ed|ing)|middle ground|compromise)\b", re.I)
+
+
+def objective_strength(text: str, dimensions: list[str]) -> ObjectiveStrength:
+    if "performance" in dimensions and "visual_quality" in dimensions and _BALANCE.search(text):
+        return "balanced"
+    if "performance" in dimensions and _MAX_FPS.search(text):
+        return "max_fps"
+    if "visual_quality" in dimensions and _MAX_FIDELITY.search(text):
+        return "max_fidelity"
+    if "visibility" in dimensions and {"performance", "input_latency"}.intersection(dimensions):
+        return "competitive"
+    if "performance" in dimensions and "visual_quality" in dimensions:
+        return "balanced"
+    return "ordinary"
+
+
+# The catalogue ranks ordinary compromises first. These endpoints order the controls whose rendering
+# trade-offs differ by intensity. Avoid extrapolating to resolution, frame caps or arbitrary sliders.
+_FPS_ENDPOINTS = {
+    "cs2.video.msaa": "0",
+    "cs2.video.global_shadow_quality": "0",
+    "cs2.video.model_texture_detail": "0",
+    "cs2.video.texture_filtering": "0",
+    "cs2.video.particle_detail": "0",
+    "cs2.video.fsr": "4",
+    "val.video.material_quality": "low",
+    "val.video.texture_quality": "low",
+    "val.video.detail_quality": "low",
+    "val.video.ui_quality": "low",
+    "val.video.anti_aliasing": "none",
+    "val.video.anisotropic_filtering": "1x",
+}
+_FIDELITY_ENDPOINTS = {
+    "cs2.video.msaa": "8",
+    "cs2.video.global_shadow_quality": "3",
+    "cs2.video.model_texture_detail": "2",
+    "cs2.video.texture_filtering": "5",
+    "cs2.video.shader_detail": "1",
+    "cs2.video.particle_detail": "3",
+    "cs2.video.ambient_occlusion": "3",
+    "cs2.video.parallax_occlusion": "1",
+    "cs2.video.hdr": "-1",
+    "cs2.video.fsr": "0",
+    "val.video.anisotropic_filtering": "16x",
+}
+
+
+def extreme_goal_hint(setting: Setting, strength: ObjectiveStrength) -> GoalHint | None:
+    if strength == "max_fps":
+        dimension, endpoint = "performance", _FPS_ENDPOINTS.get(setting.id)
+        why = "This is the lowest rendering-cost option for this control. It can reduce visual detail or clarity."
+    elif strength == "max_fidelity":
+        dimension, endpoint = "visual_quality", _FIDELITY_ENDPOINTS.get(setting.id)
+        why = "This is the highest-fidelity option for this control. It may cost rendering performance."
+    else:
+        return None
+    if endpoint is None or not any(o.value == endpoint for o in setting.validOptions or []):
+        return None
+    return GoalHint(dimension=dimension, prefer=[endpoint], why=why, basis="editorial")
 
 
 @dataclass(frozen=True)
@@ -50,6 +125,7 @@ class Objective:
     explanation: str | None
     clear: bool
     explicit: bool
+    strength: ObjectiveStrength = "ordinary"
 
 
 _QUOTE = re.compile(r""" "[^"\n]+" | “[^”\n]+” | (?<!\w)'[^'\n]+'(?!\w) """, re.X)
@@ -80,9 +156,19 @@ def interpret_objective(message: str) -> Objective:
             clause = clause[:cost.start()] + clause[cost.end():]
         positive.append(re.split(r"\b(?:willing to sacrifice|at the cost of|at the expense of)\b", clause,
                                  maxsplit=1, flags=re.I)[0])
-    dims = detect_dimensions(". ".join(positive))
+    positive_text = ". ".join(positive)
+    dims = detect_dimensions(positive_text)
+    if _MAX_FPS.search(positive_text) and "performance" not in dims:
+        dims.insert(0, "performance")
+    if _MAX_FIDELITY.search(positive_text) and "visual_quality" not in dims:
+        dims.insert(0, "visual_quality")
+    strength = objective_strength(positive_text, dims)
+    if strength == "max_fps":
+        dims = ["performance", *(d for d in dims if d not in {"performance", "visual_quality"})]
+    elif strength == "max_fidelity":
+        dims = ["visual_quality", *(d for d in dims if d not in {"performance", "visual_quality"})]
     explicit = bool(text and not clear and not is_speculative(text) and is_goal_statement(text, dims))
-    return Objective(text, dims, explanation, clear, explicit)
+    return Objective(text, dims, explanation, clear, explicit, strength)
 
 
 def objective_takes_precedence(text: str) -> bool:
@@ -96,9 +182,6 @@ def protected_setting_ids(store, game: str, message: str) -> set[str]:
     if quoted_as_example(message):
         return protected
     for match in matches:
-        if match["only"]:
-            protected.update(s.id for s in settings if s.tabId != "video" or s.controlType == "preset")
-            continue
         terms = _END_PROTECTION.split(match["keep"] or match["avoid"] or match["shadows"], maxsplit=1)[0].lower()
         for s in settings:
             label = s.exactLabel.lower()
@@ -141,15 +224,30 @@ def prepare_objective(store, profile, conn, game: str, message: str, scope_overr
         r"\b(?:without changing|don't change|do not change)\b", message, re.I
     ):
         scope_plan = replace(scope_plan, scope="explain_only", auto_stage=False, max_recs=0)
-    if objective.dimensions and any(match["only"] for match in _PROTECT.finditer(message)):
-        scope_plan = replace(scope_plan, inferred_dimensions=objective.dimensions)
+    active = objective
+    if scope_plan.is_supplement:
+        goals = profile.session_goals(conn, game)
+        if goals:
+            active = interpret_objective(goals[-1]["text"])
+    if active.explicit and (graphics_scope(active.text) or active.strength in ("max_fps", "max_fidelity")):
+        scope_plan = replace(
+            scope_plan, setting_domain="graphics",
+            inferred_dimensions=[d for d in active.dimensions if d in ("performance", "input_latency", "visual_quality", "visibility")],
+        )
+    scope_plan = replace(scope_plan, objective_strength=active.strength)
+    if active.strength in ("max_fps", "max_fidelity") and scope_plan.scope == "category_optimization":
+        scope_plan = replace(scope_plan, max_recs=20)
     # A fresh task starts from applicable preferences. The preceding objective remains active
     # for follow-ups until replaced or cleared.
     new_objective = objective.explicit and bool(scope_plan.inferred_dimensions) and not scope_plan.is_supplement
     weights = profile.dimension_weights(conn, game, include_objective=not new_objective)
     if new_objective:
         profile.prioritize_objective(weights, scope_plan.inferred_dimensions, "your request in this chat",
-                                     takes_precedence=objective_takes_precedence(objective.text))
+                                     takes_precedence=objective.strength in ("max_fps", "max_fidelity")
+                                     or objective_takes_precedence(objective.text))
+    if scope_plan.setting_domain == "graphics" and scope_plan.inferred_dimensions:
+        relevant = scope_plan.inferred_dimensions
+        weights = {d: w for d, w in weights.items() if d in relevant or w["weight"] < 0}
     protected = protected_setting_ids(store, game, message)
     if not new_objective:
         protected.update(profile.objective_protections(conn, game))

@@ -61,78 +61,82 @@ def _values_match_text(a: Any, b: Any) -> bool:
         return str(a or "").strip().lower() == str(b or "").strip().lower()
 
 
+MANUAL_SOURCES = {"manual", "manual_batch"}
+APPLIED_SOURCES = {"ai_applied", "fallback_applied", "rule_applied", "history_applied"}
+
+
+def setting_observations(store, conn: sqlite3.Connection, game: str,
+                         setting_id: Optional[str] = None) -> dict[str, dict[str, Any]]:
+    """Classify the current uninterrupted sequence of edits for each setting."""
+    values = store.values(conn, game)
+    scenario = store.session(conn).get("scenario")
+    histories: dict[str, list[sqlite3.Row]] = {}
+    clause, params = (" AND e.setting_id = ?", (game, setting_id)) if setting_id else ("", (game,))
+    for event in conn.execute(
+        "SELECT e.*, b.source, b.session_id FROM change_events e JOIN change_batches b ON e.batch_id = b.id "
+        f"WHERE e.game = ?{clause} ORDER BY e.revision_after, b.rowid, e.rowid", params
+    ):
+        histories.setdefault(event["setting_id"], []).append(event)
+
+    observations = {}
+    for setting in store.registry.settings(game):
+        if setting_id and setting.id != setting_id:
+            continue
+        current = values.get(setting.id, {"value": None, "revision": 0})
+        value = current["value"]
+        matches_default = values_equal(value, setting.sampleInitialValue)
+        events = histories.get(setting.id, [])
+        latest = events[-1] if events else None
+        if latest and (latest["revision_after"] != current["revision"]
+                       or not values_equal(loads(latest["new_value_json"]), value)):
+            latest = None
+
+        kind, label = "default", "Current simulator default"
+        edit_count = 0
+        start_value = value
+        if latest is None:
+            if (not matches_default or
+                    game == "valorant" and scenario in ("valorant_onboarding_to_cs2", "valorant_history_new_cs2")):
+                kind, label = "scenario_seed", "Scenario or fixture configuration"
+        elif latest["source"] in MANUAL_SOURCES:
+            # A return to the value present before a series of manual edits supplies no net preference evidence.
+            manual_run = []
+            for event in reversed(events):
+                if event["source"] not in MANUAL_SOURCES:
+                    break
+                if manual_run and not values_equal(loads(event["new_value_json"]), loads(manual_run[-1]["old_value_json"])):
+                    break
+                manual_run.append(event)
+            edit_count = len(manual_run)
+            start_value = loads(manual_run[-1]["old_value_json"])
+            if values_equal(value, start_value):
+                kind, label = "reverted", "Returned to the previous configuration"
+            else:
+                kind, label = "user_manual", "Set manually by you"
+        elif latest["source"] == "undo":
+            kind, label = "undo", "Restored via Undo"
+        elif latest["source"] in APPLIED_SOURCES:
+            kind, label = latest["source"], "Applied by you from suggestion"
+        elif latest["source"] == "preset":
+            kind, label = "preset", "Set by a preset"
+        else:
+            kind, label = "scenario_seed", "Scenario or fixture configuration"
+
+        observations[setting.id] = {
+            "settingId": setting.id, "game": game, "label": setting.exactLabel,
+            "category": setting.category, "path": setting.canonicalPath, "controlType": setting.controlType,
+            "value": value, "display": display_value(setting, value), "revision": current["revision"],
+            "sourceKind": kind, "sourceLabel": label,
+            "deliberate": kind == "user_manual" or kind in APPLIED_SOURCES,
+            "manualEditCount": edit_count, "initialValue": start_value, "batchId": latest["batch_id"] if latest else None,
+            "eventId": latest["id"] if latest else None, "updatedAt": latest["created_at"] if latest else None,
+            "matchesDefault": matches_default,
+        }
+    return observations
+
+
 def observe_setting(store, conn: sqlite3.Connection, game: str, setting_id: str) -> Optional[dict[str, Any]]:
-    """Inspect a live setting alongside its origin provenance (manual, AI-applied, scenario seed, or default)."""
-    s = store.registry.setting(game, setting_id)
-    if s is None:
-        return None
-    vals = store.flat_values(conn, game)
-    cur = vals.get(setting_id)
-    cur_disp = display_value(s, cur)
-
-    latest = conn.execute(
-        "SELECT b.id AS batch_id, b.source AS source, b.created_at AS created_at "
-        "FROM change_events e JOIN change_batches b ON b.id = e.batch_id "
-        "WHERE b.game = ? AND e.setting_id = ? AND b.source != 'reset' AND b.undone_by_batch_id IS NULL "
-        "ORDER BY b.created_at DESC, b.rowid DESC LIMIT 1",
-        (game, setting_id),
-    ).fetchone()
-
-    sess = store.session(conn)
-    scenario_name = sess.get("scenario")
-
-    if latest is not None:
-        src = latest["source"]
-        if src in ("manual", "manual_batch", "preset"):
-            kind = "user_manual"
-            label = "Set manually by you"
-            deliberate = True
-        elif src == "undo":
-            kind = "undo"
-            label = "Restored via Undo"
-            deliberate = True
-        elif src in ("ai_applied", "fallback_applied", "rule_applied", "history_applied"):
-            kind = src
-            label = "Applied by you from suggestion"
-            deliberate = True
-        else:
-            kind = src
-            label = "Updated in session"
-            deliberate = True
-        batch_id = latest["batch_id"]
-        updated_at = latest["created_at"]
-    else:
-        batch_id = None
-        updated_at = None
-        if not values_equal(cur, s.sampleInitialValue) and scenario_name not in (None, "default"):
-            kind = "scenario_seed"
-            label = f"Scenario preset ({scenario_name})"
-            deliberate = False
-        elif scenario_name in ("valorant_onboarding_to_cs2", "valorant_history_new_cs2") and game == "valorant":
-            # Seeded scenario may explicitly set values that happen to match sampleInitialValue (e.g., 0.35)
-            kind = "scenario_seed"
-            label = f"Scenario configuration ({scenario_name})"
-            deliberate = False
-        else:
-            kind = "default"
-            label = "Current simulator default"
-            deliberate = False
-
-    return {
-        "settingId": s.id,
-        "game": game,
-        "label": s.exactLabel,
-        "path": s.canonicalPath,
-        "controlType": s.controlType,
-        "value": cur,
-        "display": cur_disp,
-        "sourceKind": kind,
-        "sourceLabel": label,
-        "deliberate": deliberate,
-        "batchId": batch_id,
-        "updatedAt": updated_at,
-        "matchesDefault": values_equal(cur, s.sampleInitialValue),
-    }
+    return setting_observations(store, conn, game, setting_id).get(setting_id)
 
 
 def detect_fact_discrepancies(store, profile, conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -184,13 +188,15 @@ def longitudinal_signals(
         (game,),
     ).fetchall()
     explicit = {p["dimension"] for p in profile.applicable_preferences(conn, game)}
+    observations = setting_observations(store, conn, game)
     supporting: dict[str, list[dict[str, Any]]] = {}
     contrary: set[str] = set()
     for row in rows:
         setting = store.registry.setting(game, row["setting_id"])
-        if setting is None:
+        obs = observations.get(row["setting_id"])
+        if setting is None or not obs or obs["sourceKind"] != "user_manual":
             continue
-        old, new = loads(row["old_value_json"]), loads(row["new_value_json"])
+        old, new = obs["initialValue"], obs["value"]
         for hint in setting.goalHints:
             was = any(values_equal(old, value) for value in hint.prefer)
             is_now = any(values_equal(new, value) for value in hint.prefer)
@@ -230,14 +236,17 @@ def longitudinal_signals(
 
 def build_observed_summary(store, profile, conn: sqlite3.Connection, current_game: str) -> dict[str, Any]:
     """Build a concise, epistemically honest 'What I've noticed' snapshot for UI and model context."""
+    from .cross_game import cross_game_evidence
+
     other_game = "valorant" if current_game == "cs2" else "cs2"
+    evidence = cross_game_evidence(store, profile, conn, other_game, current_game)
     key_settings: list[dict[str, Any]] = []
 
     for spec in ONBOARDING_OBSERVATION_SPECS:
         src_sid = spec["valorantId"] if other_game == "valorant" else spec["cs2Id"]
         tgt_sid = spec["valorantId"] if current_game == "valorant" else spec["cs2Id"]
-        src_obs = observe_setting(store, conn, other_game, src_sid)
-        tgt_obs = observe_setting(store, conn, current_game, tgt_sid)
+        src_obs = evidence["sourceSettings"].get(src_sid)
+        tgt_obs = evidence["targetSettings"].get(tgt_sid)
         if src_obs:
             key_settings.append(src_obs)
         if tgt_obs and (tgt_obs["deliberate"] or not src_obs or not _values_match_text(tgt_obs["display"], src_obs["display"])):
@@ -281,6 +290,13 @@ def build_observed_summary(store, profile, conn: sqlite3.Connection, current_gam
     discrepancies = detect_fact_discrepancies(store, profile, conn)
     return {
         "keySettings": key_settings[:6],
+        "crossGameEvidence": {
+            **evidence,
+            "sourceSettings": {
+                sid: row for sid, row in evidence["sourceSettings"].items()
+                if row["sourceKind"] != "default"
+            },
+        },
         "recentActions": recent_actions[:4],
         "tentativeSignals": tentative_signals[:2],
         "discrepancies": discrepancies,

@@ -13,6 +13,7 @@ from ..domain.cross_game import compare_cross_game, parse_cross_game_direction
 from ..domain.planner import build_coverage_audit
 from ..domain.profile import PERSONAL_FACT_TYPES, ProfileService
 from ..domain.store import Store
+from .exact import exact_draft, preserves_other_settings
 from .intent import (
     classify,
     detect_dimensions,
@@ -55,6 +56,17 @@ def fallback_turn(
     scope_override: Optional[str] = None,
 ) -> tuple[AssistantDraft, ScopePlan, dict[str, Any]]:
     """Build deterministic fallback draft together with authoritative scope & coverage metadata."""
+    exact = None if is_speculative(message) else exact_draft(store, game, message, allow_partial=True)
+    if exact is None and preserves_other_settings(message):
+        exact = AssistantDraft(intent="clarify", reply="Which setting and exact value would you like to change?")
+    if exact is not None:
+        count = len(exact.recommendations)
+        return exact, ScopePlan(
+            scope="focused" if count else "explain_only",
+            max_recs=count, auto_stage=bool(count), include_minor=False,
+            is_supplement=False, reason="Exact catalogue commands", inferred_dimensions=[],
+        ), _empty_audit()
+
     intent = classify(message)
     dims = detect_dimensions(message)
     ctx = ToolContext(store=store, profile=profile, game=game, ui_state=ui_state)

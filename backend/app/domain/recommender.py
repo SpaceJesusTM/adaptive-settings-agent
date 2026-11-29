@@ -15,9 +15,9 @@ import sqlite3
 from typing import Any, Optional
 
 from ..catalog.schema import DIMENSION_LABELS, Setting
-from .cross_game import convert_hipfire_sensitivity
+from .cross_game import convert_hipfire_sensitivity, cross_game_evidence, cross_game_opportunities
 from .db import dumps, loads, new_id, now_iso, write_tx
-from .errors import Invalid
+from .errors import Conflict, Invalid
 from .observations import ONBOARDING_OBSERVATION_SPECS, detect_fact_discrepancies, longitudinal_signals, observe_setting
 from .profile import ProfileService
 from .store import Store
@@ -118,10 +118,30 @@ def _dismissal_signature(weights: dict[str, dict[str, Any]], extra: str = "") ->
     return hashlib.sha1(f"{base}:{extra}".encode()).hexdigest()[:12]
 
 
-def _candidate_dismissal(card: dict[str, Any]) -> str:
+def discover_signature(card: dict[str, Any]) -> str:
     # A change in unrelated profile evidence should not resurrect an equivalent suggestion.
     key = [card.get("triggerGroup"), card.get("kind"), card.get("dimension"), card.get("targetValue")]
+    if card.get("triggerGroup") == "cross_game":
+        obs = card["transferEvidence"]
+        key = ["cross_game", obs["game"], obs["settingId"], obs["value"], obs["sourceKind"]]
+    elif card.get("triggerGroup") == "followup":
+        key.append(card.get("triggerBatchId"))
+    elif card.get("triggerGroup") == "onboarding":
+        key.append(card.get("checkId"))
     return "candidate:" + dumps(key)
+
+
+def resolve_discover_card(conn: sqlite3.Connection, store: Store, game: str, card: dict[str, Any], resolution: str) -> None:
+    """Remember a resolved opportunity using the same identity as a dismissal."""
+    session = store.session(conn)["sessionId"]
+    signature = discover_signature(card)
+    conn.execute(
+        "INSERT INTO dismissals(id, game, setting_id, reason, signature, session_id, created_at) "
+        "SELECT ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS "
+        "(SELECT 1 FROM dismissals WHERE game = ? AND setting_id = ? AND signature = ? AND session_id = ?)",
+        (new_id("dis"), game, card["settingId"], resolution, signature, session, now_iso(),
+         game, card["settingId"], signature, session),
+    )
 
 
 def rank_candidates(
@@ -236,7 +256,7 @@ def rank_candidates(
             "verificationStatus": s.verificationStatus,
             "order": s.order,
         }
-        if (s.id, _candidate_dismissal(card)) not in scoped_dismissals:
+        if (s.id, discover_signature(card)) not in scoped_dismissals:
             out.append(card)
     out.sort(key=lambda c: (-c["score"], c["order"]))
     return out[:limit]
@@ -706,16 +726,44 @@ class RelevantNowService:
         self.profile = profile
         self.policy = policy
 
-    def _state_signature(self, conn: sqlite3.Connection, game: str, weights: dict[str, dict[str, Any]]) -> str:
+    def _state_signature(self, conn: sqlite3.Connection, game: str, weights: dict[str, dict[str, Any]],
+                         candidates: list[dict[str, Any]]) -> str:
         ob = self.profile.get_onboarding(conn, game)
-        fups = detect_followup_cards(self.store, self.profile, conn, game)
-        extra = "|".join([
-            str(ob.get("status")),
-            ",".join(f["settingId"] for f in fups),
-            ",".join(f["id"] for f in self.profile.personal_facts(conn)),
-            ",".join(d for g in self.profile.session_goals(conn, game) for d in g.get("dimensions", [])),
+        extra = dumps([
+            ob["status"], [(c["settingId"], discover_signature(c)) for c in candidates],
+            [f["id"] for f in self.profile.personal_facts(conn)],
+            [d for g in self.profile.session_goals(conn, game) for d in g.get("dimensions", [])],
         ])
         return _dismissal_signature(weights, extra)
+
+    def _cross_game_cards(self, conn: sqlite3.Connection, game: str) -> list[dict[str, Any]]:
+        source = "valorant" if game == "cs2" else "cs2"
+        evidence = cross_game_evidence(self.store, self.profile, conn, source, game)
+        cards = []
+        seen = set()
+        for item in cross_game_opportunities(self.store, self.profile, conn, evidence):
+            if item["settingId"] in seen:
+                continue
+            seen.add(item["settingId"])
+            target = item["target"]
+            setting = self.store.require_setting(game, item["settingId"])
+            cards.append({
+                "kind": "change" if item["canStage"] else "inspect",
+                "triggerGroup": "cross_game", "triggerLabel": "From your other game",
+                "settingId": setting.id, "label": setting.exactLabel, "path": setting.canonicalPath,
+                "currentValue": target["value"], "currentDisplay": target["display"],
+                "targetValue": item["targetValue"] if item["targetValue"] is not None else target["value"],
+                "targetDisplay": item["targetDisplay"] or "Inspect setting",
+                "score": item["score"], "dimension": item["dimension"],
+                "dimensionLabel": DIMENSION_LABELS[item["dimension"]],
+                "whatItDoes": setting.description, "whatItDoesSource": setting.descriptionSource,
+                "why": item["why"], "whyOrigin": "cross_game_mapping", "whyBasis": "editorial",
+                "basedOn": [item["basedOn"]], "crossGame": True, "tradeoff": item["tradeoff"],
+                "sourceURL": setting.sourceURL, "verificationStatus": setting.verificationStatus, "order": setting.order,
+                "transferEvidence": item["source"], "uncertainty": item["uncertainty"],
+                "canStage": item["canStage"], "collisionReason": item["collisionReason"],
+            })
+        return cards
 
     def _card_state(
         self,
@@ -733,7 +781,27 @@ class RelevantNowService:
         ob = self.profile.get_onboarding(conn, game)
         weights = weights if weights is not None else self.profile.dimension_weights(conn, game)
         check_id = card.get("checkId")
-        if state != "dismissed":
+        if state not in ("checked", "dismissed", "rejected", "applied"):
+            if conn.execute(
+                "SELECT 1 FROM proposal_items i JOIN proposals p ON p.id = i.proposal_id WHERE p.game = ? AND "
+                "p.status = 'pending' AND i.status = 'pending' AND i.setting_id = ?",
+                (game, s.id),
+            ).fetchone():
+                return {**card, "state": "staged", "liveValue": cur, "liveDisplay": display_value(s, cur)}
+            resolution = conn.execute(
+                "SELECT reason FROM dismissals WHERE game = ? AND setting_id = ? AND signature = ? AND session_id = ? "
+                "ORDER BY rowid DESC LIMIT 1",
+                (game, s.id, discover_signature(card), self.store.session(conn)["sessionId"]),
+            ).fetchone()
+            if resolution:
+                reason = resolution["reason"]
+                state = reason if reason in ("checked", "applied", "rejected") else "dismissed"
+                return {**card, "state": state, "liveValue": cur, "liveDisplay": display_value(s, cur)}
+            if card.get("triggerGroup") == "cross_game":
+                evidence = card["transferEvidence"]
+                obs = observe_setting(self.store, conn, evidence["game"], evidence["settingId"])
+                if not obs or not values_equal(obs["value"], evidence["value"]) or obs["sourceKind"] != evidence["sourceKind"]:
+                    return {**card, "state": "stale", "liveValue": cur, "liveDisplay": display_value(s, cur)}
             if card.get("triggerGroup") == "followup":
                 rule_id = card.get("ruleId")
                 trig_batch_id = card.get("triggerBatchId")
@@ -839,7 +907,7 @@ class RelevantNowService:
             }
             dismissed = conn.execute(
                 "SELECT 1 FROM dismissals WHERE game = ? AND setting_id = ? AND session_id = ? AND signature = ?",
-                (game, setting.id, sess_id, _candidate_dismissal(card)),
+                (game, setting.id, sess_id, discover_signature(card)),
             ).fetchone()
             if not dismissed:
                 return card
@@ -965,7 +1033,25 @@ class RelevantNowService:
         objectives = self.profile.session_goals(conn, game)
         if objectives:
             ob_cards = [c for c in ob_cards if c.get("crossGame") or weights.get(c.get("dimension"), {}).get("weight", 0) > 0]
-        if self.policy == "utility":
+        transfers = self._cross_game_cards(conn, game)
+        transfer_ids = {c["settingId"] for c in transfers}
+        ob_cards = [c for c in ob_cards if c["settingId"] not in transfer_ids]
+        conn_pending = {
+            row["setting_id"] for row in conn.execute(
+                "SELECT i.setting_id FROM proposal_items i JOIN proposals p ON p.id=i.proposal_id "
+                "WHERE p.game=? AND p.status='pending' AND i.status='pending'", (game,)
+            )
+        }
+        resolved = {(row["setting_id"], row["signature"]) for row in conn.execute(
+            "SELECT setting_id,signature FROM dismissals WHERE game=? AND session_id=?",
+            (game, self.store.session(conn)["sessionId"]),
+        )}
+        def active(cards):
+            return [c for c in cards if c["settingId"] not in conn_pending
+                    and (c["settingId"], discover_signature(c)) not in resolved]
+
+        transfers, ob_cards, followup_cards = active(transfers), active(ob_cards), active(followup_cards)
+        if self.policy == "utility" and not transfers:
             selected = self._utility_selection(conn, game, weights, objectives, protected, followup_cards + goal_cards + ob_cards)
             if selected or not objectives:
                 return selected
@@ -979,8 +1065,10 @@ class RelevantNowService:
         seen_ids: set[str] = set()
         has_cross_ob = any(c.get("crossGame") for c in ob_cards)
         buckets: tuple[list[dict[str, Any]], ...] = (
-            (ctx_cards, followup_cards, ob_cards, non_ctx_goal_cards)
-            if has_cross_ob or not non_ctx_goal_cards
+            (ctx_cards, followup_cards, non_ctx_goal_cards, transfers, ob_cards)
+            if objectives and transfers
+            else (ctx_cards, followup_cards, transfers, ob_cards, non_ctx_goal_cards)
+            if transfers or has_cross_ob or not non_ctx_goal_cards
             else (ctx_cards, followup_cards, non_ctx_goal_cards[:2], ob_cards[:2], non_ctx_goal_cards[2:], ob_cards[2:])
         )
 
@@ -993,6 +1081,40 @@ class RelevantNowService:
                 if len(merged) >= MAX_RELEVANT_NOW:
                     return merged
         return merged
+
+    def history(self, game: str, limit: int) -> list[dict[str, Any]]:
+        batches = self.store.history(game, limit)
+        conn = self.store.connect()
+        try:
+            current = self.store.flat_values(conn, game)
+            for batch in batches:
+                batch.update(entryType="change_batch", appliedCount=len(batch["events"]))
+                if not batch["proposalId"]:
+                    continue
+                row = conn.execute("SELECT plan_json FROM proposals WHERE id=?", (batch["proposalId"],)).fetchone()
+                plan = (loads(row["plan_json"], {}) or {}) if row else {}
+                card = plan.get("discoverCard")
+                batch["originalProposalCount"] = conn.execute(
+                    "SELECT count(*) FROM proposal_items WHERE proposal_id=?", (batch["proposalId"],)
+                ).fetchone()[0]
+                if card:
+                    batch.update(sourceLabel="Applied from Discover", discoverCard=card)
+            inspections = []
+            for row in conn.execute(
+                "SELECT id, detail, created_at FROM evidence WHERE game=? AND kind='discover_inspection' "
+                "ORDER BY created_at DESC, rowid DESC LIMIT ?", (game, limit)
+            ):
+                card = loads(row["detail"], {})
+                setting = self.store.require_setting(game, card["settingId"])
+                card.update(liveValue=current[setting.id], liveDisplay=display_value(setting, current[setting.id]))
+                inspections.append({
+                    "entryType": "discover_inspection", "batchId": row["id"], "game": game,
+                    "source": "discover_inspection", "sourceLabel": "Checked in Discover", "label": card["label"],
+                    "createdAt": row["created_at"], "undoable": False, "events": [], "discoverCard": card,
+                })
+            return sorted(batches + inspections, key=lambda entry: entry["createdAt"], reverse=True)[:limit]
+        finally:
+            conn.close()
 
     def get(self, game: str) -> dict[str, Any]:
         conn = self.store.connect()
@@ -1007,6 +1129,7 @@ class RelevantNowService:
                 return {
                     "game": game,
                     "items": [],
+                    "activeCount": 0,
                     "trigger": None,
                     "createdAt": None,
                     "updateAvailable": False,
@@ -1019,7 +1142,7 @@ class RelevantNowService:
             fresh = self._collect_candidates(conn, game)
             visible = [c["settingId"] for c in items if c["state"] in ("suggested", "changed")]
             fresh_ids = [c["settingId"] for c in fresh]
-            cur_sig = self._state_signature(conn, game, weights)
+            cur_sig = self._state_signature(conn, game, weights, fresh)
             update_available = bool(fresh_ids) and (
                 cur_sig != row["signature"]
                 or (len(visible) == 0 and any(f not in [c["settingId"] for c in items] for f in fresh_ids))
@@ -1027,6 +1150,7 @@ class RelevantNowService:
             return {
                 "game": game,
                 "items": items,
+                "activeCount": len(visible),
                 "trigger": row["trigger"],
                 "createdAt": row["created_at"],
                 "updateAvailable": update_available,
@@ -1063,13 +1187,13 @@ class RelevantNowService:
                 for card in cands:
                     prior = existing.get(card["settingId"])
                     if prior and all(prior.get(key) == card.get(key) for key in
-                                     ("triggerGroup", "kind", "dimension", "targetValue", "checkId", "triggerBatchId", "why")):
+                                     ("triggerGroup", "kind", "dimension", "targetValue", "checkId", "triggerBatchId", "why", "transferEvidence")):
                         card_id = prior["cardId"]
                     else:
                         card_id = new_id("card")
                     items.append({**card, "cardId": card_id, "state": "suggested"})
-                sig = self._state_signature(conn, game, weights)
-                if not old or items != previous or old["signature"] != sig or trigger == "user_refresh":
+                sig = self._state_signature(conn, game, weights, cands)
+                if not old or items != previous or old["signature"] != sig:
                     conn.execute(
                         "INSERT INTO relevant_now(game, items_json, signature, trigger, created_at) VALUES (?,?,?,?,?) "
                         "ON CONFLICT(game) DO UPDATE SET items_json = excluded.items_json, signature = excluded.signature, "
@@ -1097,8 +1221,6 @@ class RelevantNowService:
         try:
             with write_tx(conn):
                 ob = self.profile.get_onboarding(conn, game)
-                if check_id.startswith("ob_"):
-                    ob = self.profile.mark_onboarding_check(conn, game, check_id, action="complete")
                 row = conn.execute("SELECT items_json FROM relevant_now WHERE game = ?", (game,)).fetchone()
                 if row:
                     items = loads(row["items_json"], [])
@@ -1107,7 +1229,19 @@ class RelevantNowService:
                         matches_fu = c.get("triggerGroup") == "followup" and check_id in (
                             c.get("ruleId"), c.get("settingId"), c.get("cardId")
                         )
-                        if matches_ob or matches_fu:
+                        if not (matches_ob or matches_fu or c.get("cardId") == check_id):
+                            continue
+                        if c.get("kind") == "inspect" and self._card_state(conn, game, c)["state"] in ("suggested", "changed"):
+                            if matches_ob and check_id.startswith("ob_"):
+                                ob = self.profile.mark_onboarding_check(conn, game, check_id, action="complete")
+                            snapshot = {**self._card_state(conn, game, c), "state": "checked"}
+                            resolve_discover_card(conn, self.store, game, c, "checked")
+                            conn.execute(
+                                "INSERT OR IGNORE INTO evidence(id, kind, game, setting_id, detail, session_id, created_at) "
+                                "VALUES (?, 'discover_inspection', ?, ?, ?, ?, ?)",
+                                ("inspection:" + c["cardId"], game, c["settingId"], dumps(snapshot),
+                                 self.store.session(conn)["sessionId"], now_iso()),
+                            )
                             c["state"] = "checked"
                             if matches_fu and c.get("ruleId") and c.get("triggerBatchId"):
                                 conn.execute(
@@ -1130,6 +1264,8 @@ class RelevantNowService:
         try:
             with write_tx(conn):
                 self.profile.set_onboarding_status_tx(conn, game, "active", clear_dismissed=True)
+                conn.execute("DELETE FROM dismissals WHERE game=? AND signature LIKE ?",
+                             (game, 'candidate:["onboarding"%'))
         finally:
             conn.close()
         return self.refresh(game, "onboarding_revisit")
@@ -1143,7 +1279,7 @@ class RelevantNowService:
                 sess_id = self.store.session(conn)["sessionId"]
                 row = conn.execute("SELECT items_json FROM relevant_now WHERE game = ?", (game,)).fetchone()
                 active = next((c for c in loads(row["items_json"], []) if c["settingId"] == setting_id), None) if row else None
-                signature = _candidate_dismissal(active) if active else ProfileService.signature(weights)
+                signature = discover_signature(active) if active else ProfileService.signature(weights)
                 conn.execute(
                     "INSERT INTO dismissals(id, game, setting_id, reason, signature, session_id, created_at) VALUES (?,?,?,?,?,?,?)",
                     (new_id("dis"), game, setting_id, reason, signature, sess_id, now_iso()),

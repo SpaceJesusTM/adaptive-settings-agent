@@ -29,9 +29,10 @@ class Services:
 
 
 def build_services(settings: Optional[Settings] = None, *, model_factory: ModelFactory = make_chat_models,
-                   seed: bool = True) -> Services:
+                   seed: bool = True, registry: Optional[CatalogRegistry] = None) -> Services:
     settings = settings or get_settings()
-    registry = load_registry(settings.catalog_dir)
+    if registry is None:
+        registry = load_registry(settings.catalog_dir)
     store = Store(settings.db_path, registry)
     if seed:
         ensure_seeded(store, settings.scenario_dir, settings.backup_dir)

@@ -17,7 +17,7 @@ from ollama import ResponseError
 from .exact import exact_draft
 from .explain import comparison_draft, pending_status_draft
 from .objective import interpret_objective, preference_removal, protected_setting_ids, quoted_as_example
-from .schemas import AssistantDraft
+from .schemas import AssistantDraft, DraftRecommendation
 from .scope import ScopePlan
 from ..catalog.schema import DIMENSION_LABELS
 from ..config import Settings
@@ -31,7 +31,10 @@ from ..domain.store import Store
 from .fallback import fallback_turn
 from .graph import InvalidModelToolCall, build_turn_graph, make_chat_models
 from .health import describe_status, model_label, probe_ollama
-from .intent import is_speculative
+from .intent import extract_sensitivity_number, is_cross_game_query, is_speculative
+from .decisions import select_candidates
+from .tools import ToolContext, compare_cross_game_settings, transfer_plan, transfer_response
+from ..domain.cross_game import is_personalized_transfer_query
 from .validate import validate_draft
 from .telemetry import TurnTelemetry
 
@@ -247,6 +250,7 @@ class AgentRunner:
         validated: Optional[dict[str, Any]] = None
         fallback_reason: Optional[str] = None
         status = "succeeded"
+        route = "offline_rules"
         try:
             conn = self.store.connect()
             try:
@@ -264,7 +268,8 @@ class AgentRunner:
                 direct_draft = (
                     exact_draft(self.store, game, message)
                     or pending_status_draft(self.store, game, message)
-                    or comparison_draft(self.store, game, message)
+                    or (comparison_draft(self.store, game, message)
+                        if self.settings.agent_reasoning_mode != "semantic" else None)
                 )
                 if direct_draft is None and protected_setting_ids(self.store, game, message) and not objective.text:
                     if not objective.explanation:
@@ -286,9 +291,22 @@ class AgentRunner:
                 # Exact setting commands and history recovery do not establish an optimization objective.
                 validated.update(goalDimensions=[], goalChanged=False, plan={**scope.to_meta(), "autoStage": scope.auto_stage})
                 self._finish(handle, status=status, result=validated,
-                             provenance={"source": "rules", "model": None, "indicator": "Catalogue and history"},
+                             provenance={"source": "rules", "model": None, "indicator": "Catalogue and history",
+                                         "route": "rules_fast_path"},
                              trace=trace, model_calls=model_calls, error=None, message=message)
                 return
+            if is_personalized_transfer_query(message, game) or (
+                is_cross_game_query(message) and "sensitiv" in message.lower()
+                and ("valorant" in message.lower() or "cs2" in message.lower())
+            ):
+                ctx = ToolContext(self.store, self.profile, game)
+                transfer_data = compare_cross_game_settings(ctx, message, extract_sensitivity_number(message))
+                # Saved abstract priorities continue through the normal objective planner when there are no concrete transfers.
+                if transfer_data["opportunities"] or not transfer_data["durablePriorities"] or not transfer_data["broadTransfer"]:
+                    status, validated, provenance = await self._cross_game_turn(handle, message, ai_mode, scope_override, transfer_data)
+                    self._finish(handle, status=status, result=validated, provenance=provenance,
+                                 trace=trace, model_calls=model_calls, error=provenance.get("fallbackReason"), message=message)
+                    return
             probe = await probe_ollama(self.settings) if ai_mode != "fallback" else {"state": "not_configured"}
             indicator = describe_status(probe, ai_mode)
             if ai_mode == "fallback":
@@ -296,6 +314,7 @@ class AgentRunner:
             elif probe["state"] != "connected":
                 fallback_reason = probe.get("message") or "Local model unavailable."
             else:
+                route = "rules_fallback_after_model_error"
                 handle.step(f"Asking local model {model_label(probe)}")
                 try:
                     conn = self.store.connect()
@@ -359,8 +378,12 @@ class AgentRunner:
                     fallback_reason = f"Local model error ({exc.__class__.__name__}). Check the Ollama service and model configuration."
             if validated is not None:
                 provenance = {
-                    "source": "ai",
-                    "model": model_label(probe),
+                    "source": "ai" if model_calls else "rules",
+                    "route": (
+                        "model_first" if any(call["step"] == "interpret" for call in model_calls)
+                        else f"{self.settings.agent_reasoning_mode}_model" if model_calls else "rules_fast_path"
+                    ),
+                    "model": model_label(probe) if model_calls else None,
                     "modelTag": self.settings.ollama_model,
                     "indicator": indicator["indicator"],
                 }
@@ -412,6 +435,7 @@ class AgentRunner:
                     validated["crossGameComparisons"] = audit["crossGameComparisons"]
                 provenance = {
                     "source": "fallback",
+                    "route": route,
                     "model": None,
                     "fallbackReason": fallback_reason,
                     "indicator": indicator["indicator"],
@@ -454,6 +478,91 @@ class AgentRunner:
             message=message,
         )
 
+    async def _cross_game_turn(
+        self, handle: RunHandle, message: str, ai_mode: str, scope_override: Optional[str], data: dict[str, Any]
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        ctx = ToolContext(self.store, self.profile, handle.game)
+        handle.step("Checking the saved configurations in both games")
+        start = time.perf_counter()
+        eligible, stage = transfer_plan(ctx, data, message)
+        stage = stage and scope_override != "explain_only" and not is_speculative(message)
+        cap = 4 if data["broadTransfer"] else 3
+        handle.telemetry.tools.append({
+            "tool": "compare_cross_game_settings", "by": "workflow", "ok": True,
+            "args": {"query": message[:120]}, "ms": round((time.perf_counter() - start) * 1000),
+            "observedSettings": len(data["observedSourceSettings"]), "eligibleSettings": len(eligible),
+        })
+
+        ranked = eligible
+        status = "succeeded"
+        provenance: dict[str, Any] = {"source": "rules", "model": None, "indicator": "Catalogue and history"}
+        if ai_mode != "fallback":
+            probe = await probe_ollama(self.settings)
+            if probe["state"] == "connected":
+                try:
+                    _, model = self.model_factory(self.settings)
+                    handle.step("Reviewing comparable controls with the local model")
+                    # The model chooses among catalogue-grounded options. Values and evidence come from the server.
+                    decision = await asyncio.wait_for(select_candidates(
+                        model, handle.telemetry, game=handle.game, message=message,
+                        objective="Compare the saved source-game setup with the target game.",
+                        candidates=eligible[:10], maximum=cap,
+                    ), timeout=self.settings.agent_deadline_s)
+                    if decision is not None:
+                        order = {r.setting_id: pos for pos, r in enumerate(decision.recommendations)}
+                        ranked = sorted(eligible, key=lambda item: order.get(item["settingId"], len(order)))
+                        provenance = {"source": "ai", "model": model_label(probe), "modelTag": self.settings.ollama_model,
+                                      "indicator": describe_status(probe, ai_mode)["indicator"]}
+                    else:
+                        status = "fallback"
+                        provenance["fallbackReason"] = "The local model did not return a valid selection."
+                except (TimeoutError, httpx.HTTPError, ResponseError) as exc:
+                    status = "fallback"
+                    provenance["fallbackReason"] = f"Local model selection failed ({type(exc).__name__})."
+            else:
+                status = "fallback"
+                provenance["fallbackReason"] = probe.get("message", "Local model unavailable.")
+        else:
+            status = "fallback"
+            provenance["fallbackReason"] = "Fallback mode is selected in the research controls."
+        if status == "fallback":
+            provenance.update(source="fallback", indicator="Offline catalogue and history")
+
+        chosen = ranked[:cap] if stage else []
+        transfers = {r["settingId"]: r for r in chosen}
+        scope = ScopePlan(
+            scope="focused" if stage else "explain_only", max_recs=len(chosen), auto_stage=stage,
+            include_minor=False, is_supplement=False, reason="Compared current settings with saved source-game edits.",
+            inferred_dimensions=[],
+        )
+        draft = AssistantDraft(
+            intent="recommend" if chosen else "explain",
+            reply=transfer_response(data, chosen),
+            navigate_to=next((c["targetNavigateId"] for c in data["comparisons"] if c["targetGame"] == ctx.game), None),
+            recommendations=[
+                DraftRecommendation(setting_id=r["settingId"], proposed_value=str(r["targetValue"]),
+                                    why_for_goal=r["why"], tradeoff_note=r["tradeoff"],
+                                    confidence="medium", goal_dimension=r["dimension"])
+                for r in chosen
+            ],
+        )
+        result = validate_draft(self.store, ctx.game, draft, source=provenance["source"],
+                                scope_plan=scope, max_recommendations=len(chosen), message=message,
+                                extra_protected=set(transfers).intersection(protected_setting_ids(self.store, ctx.game, message)),
+                                grounded_transfers=transfers)
+        allowed = {r["settingId"] for r in result["recommendations"]}
+        result.update(
+            reply=transfer_response(data, [r for r in chosen if r["settingId"] in allowed]),
+            goalDimensions=[], goalChanged=False, clarifyingQuestion=None,
+            crossGameComparisons=data["comparisons"], crossGameOpportunities=data["opportunities"],
+            plan={**scope.to_meta(), "autoStage": stage,
+                  "coverage": {"evaluatedCount": len(data["observedSourceSettings"]), "eligibleCount": len(eligible),
+                               "proposedCount": len(allowed), "byCategory": {}},
+                  "transfers": {sid: {"source": item["source"], "targetRevision": item["target"]["revision"]}
+                                for sid, item in transfers.items() if sid in allowed}},
+        )
+        return status, result, provenance
+
     def _finish(
         self,
         handle: RunHandle,
@@ -476,7 +585,9 @@ class AgentRunner:
                 sess = self.store.session(conn)
                 is_adaptive = sess.get("condition") == "adaptive" and bool(sess.get("adaptationEnabled", True))
                 if result is not None:
-                    result = {**result, "provenance": {**(provenance or {}), "latencyMs": latency}}
+                    result = {**result, "provenance": {
+                        **(provenance or {}), "latencyMs": latency, "modelCallCount": len(model_calls),
+                    }}
                     if provenance and provenance.get("source") == "ai" and handle.starting_context is not None:
                         now_context = self.profile.snapshot_context(conn, handle.game)
                         if handle.starting_context != now_context:
@@ -593,6 +704,27 @@ class AgentRunner:
 
                     plan_meta = result.get("plan") or {}
                     recs = result.get("recommendations") or []
+                    transfers = plan_meta.get("transfers", {})
+                    if transfers:
+                        current_values = self.store.values(conn, handle.game)
+                        source_values = {
+                            game: self.store.values(conn, game) for game in
+                            {entry["source"]["game"] for entry in transfers.values()}
+                        }
+                        stale = set()
+                        for sid, entry in transfers.items():
+                            baseline = entry["source"]
+                            source = source_values[baseline["game"]].get(baseline["settingId"], {})
+                            if (source.get("revision") != baseline["revision"]
+                                    or current_values.get(sid, {}).get("revision") != entry["targetRevision"]
+                                    or sid in self.profile.objective_protections(conn, handle.game)):
+                                stale.add(sid)
+                        if stale:
+                            recs = [r for r in recs if r["settingId"] not in stale]
+                            result["recommendations"] = recs
+                            plan_meta["coverage"]["proposedCount"] = len(recs)
+                            result["reply"] = "Some transfer settings changed during review. Review the remaining suggestions against their current values."
+                            result["validationNotes"].append("Removed transfers based on an earlier configuration.")
                     should_auto_stage = (
                         status in ("succeeded", "fallback")
                         and plan_meta.get("scope") != "explain_only"
@@ -662,6 +794,9 @@ class AgentRunner:
                 validation = {
                     "filtered": (result or {}).get("filtered", []),
                     "notes": (result or {}).get("validationNotes", []),
+                    "route": (provenance or {}).get("route"),
+                    "modelCallCount": len(model_calls),
+                    "latencyMs": latency,
                     "modelCalls": model_calls,
                     "phaseTimingsMs": handle.telemetry.phases,
                 }
