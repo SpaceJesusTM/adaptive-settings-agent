@@ -7,6 +7,22 @@ import { EMPTY, useAppStore } from "../store/useAppStore";
 import { ModelStatusPill } from "../components/chrome/StudyBar";
 import { Chat } from "./Chat";
 
+const SOURCE_CATEGORY_LABEL: Record<string, string> = {
+  explicit_statement: "explicitly stated",
+  manual_change: "manual edit",
+  ai_applied: "applied suggestion",
+  scenario_seed: "scenario preset",
+  rejected_or_dismissed: "dismissed",
+  user_checked: "checked",
+};
+const MAX_OBSERVED_SHOWN = 3;
+
+function ScopeChip({ scope, game }: { scope: "session" | "durable"; game?: GameId | null }) {
+  return scope === "session"
+    ? <span className="chip chip-scope">This session</span>
+    : <span className="chip chip-scope is-durable">Lasting{game ? ` · ${gameName(game)}` : " · all games"}</span>;
+}
+
 export function PreferencesPanel({ game }: { game: GameId }) {
   const profile = useAppStore((s) => s.profile);
   const catalogue = useAppStore((s) => s.catalogs[game]);
@@ -21,11 +37,11 @@ export function PreferencesPanel({ game }: { game: GameId }) {
   const [scope, setScope] = useState<"session" | "durable">("durable");
   const [factKey, setFactKey] = useState("mouse_sensitivity");
   const [factValue, setFactValue] = useState("");
+  const [correcting, setCorrecting] = useState<{ id: string; value: string } | null>(null);
   if (!profile) return <p className="muted">Loading…</p>;
   const goals = profile.sessionGoals[game] ?? [];
   const conflicts = profile.conflicts?.[game] ?? [];
-  const durable = profile.preferences.filter((p) => p.scope === "durable");
-  const session = profile.preferences.filter((p) => p.scope === "session");
+  const priorities = profile.preferences;
   const facts = profile.personalFacts ?? [];
   const factTypes = profile.personalFactTypes ?? [];
   const observed = profile.observed;
@@ -33,45 +49,44 @@ export function PreferencesPanel({ game }: { game: GameId }) {
   const discrepancies = observed?.discrepancies ?? [];
   const tentativeSignals = observed?.tentativeSignals ?? [];
   const recentActions = observed?.recentActions ?? [];
+  // Legacy Discover checks carry no label, so only labelled inspections can be described to the player.
+  const inspections = (observed?.crossGameEvidence?.weakInspections ?? []).filter((i) => i.label && i.game).slice(0, MAX_OBSERVED_SHOWN);
+  const nothingNoticed = !discrepancies.length && !tentativeSignals.length && !keySettings.length && !recentActions.length && !inspections.length;
 
-  const sourceCategoryLabel = (cat?: string) => {
-    switch (cat) {
-      case "explicit_statement":
-        return "explicitly stated";
-      case "manual_change":
-        return "manual edit";
-      case "ai_applied":
-        return "applied suggestion";
-      case "scenario_seed":
-        return "scenario preset";
-      case "rejected_or_dismissed":
-        return "dismissed";
-      case "user_checked":
-        return "checked";
-      default:
-        return "observed";
-    }
-  };
+  const observedRow = (k: (typeof keySettings)[number]) => (
+    <div key={`${k.game}-${k.settingId}`} className="pref-item su-obs-item">
+      <div>
+        <span className="su-obs-head">
+          <strong>{k.label}</strong> ({gameName(k.game)}): <code>{k.display}</code>
+        </span>
+        <small className="pref-origin">
+          <span className={`chip ${k.deliberate ? "chip-deliberate" : "chip-observed"}`}>{k.sourceLabel}</span>
+        </small>
+      </div>
+      <button type="button" className="link" onClick={() => goToSetting(k.game, k.settingId)}>
+        show
+      </button>
+    </div>
+  );
 
   return (
     <div className="prefs su-panel" aria-label="System Understanding">
       <div className="su-intro">
         <strong>System Understanding</strong>
-        <small>What guides suggestions automatically — without needing manual setup first.</small>
+        <small>Fills in as you chat and change settings — nothing to set up. You can remove or correct anything saved.</small>
       </div>
 
       <section aria-label="Current goal">
         <h4>Current goal · {gameName(game)}</h4>
-        <p className="muted">Derived automatically from what you ask in chat for this session.</p>
         {goals.length === 0 ? (
-          <p className="muted">
-            No active session goal yet. Mention a goal in Chat (e.g. smoother FPS or clearer visibility) and I&apos;ll adapt automatically.
-          </p>
+          <p className="muted">No active goal. Say what you want in Chat (e.g. smoother FPS) and it appears here.</p>
         ) : null}
         {goals.map((g) => (
           <div key={g.id} className="goal-chip">
             <span>“{g.text}”</span>
-            <small>Focus: {g.dimensions.map((d) => profile.dimensions.find((x) => x.id === d)?.label ?? d).join(", ")}</small>
+            <small>
+              <span className="chip chip-scope">This session</span> Focus: {g.dimensions.map((d) => profile.dimensions.find((x) => x.id === d)?.label ?? d).join(", ")}
+            </small>
             {g.protectedSettingIds?.length ? (
               <details>
                 <summary>Settings kept unchanged ({g.protectedSettingIds.length})</summary>
@@ -98,7 +113,7 @@ export function PreferencesPanel({ game }: { game: GameId }) {
 
       <section aria-label="What I have noticed">
         <h4>What I&apos;ve noticed automatically</h4>
-        <p className="muted">Live observations from your simulated menus — never treats defaults or presets as personal intent.</p>
+        {nothingNoticed ? <p className="muted">Nothing yet. Changes you make in the menus show up here as tentative notes.</p> : null}
         {discrepancies.length ? (
           <div className="su-discrepancy-list" role="alert">
             {discrepancies.map((d) => (
@@ -122,28 +137,31 @@ export function PreferencesPanel({ game }: { game: GameId }) {
             {tentativeSignals.map((sig) => (
               <div key={sig.dimension} className="su-tentative">
                 <span className="chip chip-tentative">Tentative — not saved</span>
-                <p>{sig.explanation}</p>
+                {sig.game ? <small className="pref-origin"> from your manual edits in {gameName(sig.game)}</small> : null}
+                {/* The chip already says "tentative / not saved", so the backend's repeated prefix is dropped here. */}
+                <p>{sig.explanation.replace(/^Tentative(?: pattern)?\s*\(not saved\):\s*/i, "")}</p>
               </div>
             ))}
           </div>
         ) : null}
+        {inspections.map((i) => (
+          <div key={`${i.game}-${i.settingId}`} className="su-tentative">
+            <span className="chip chip-tentative">Looked at only — not a preference</span>
+            <p>
+              You viewed {i.label} in {gameName(i.game!)}{i.count && i.count > 1 ? ` (${i.count} times)` : ""}.{" "}
+              <button type="button" className="link" onClick={() => goToSetting(i.game!, i.settingId)}>show</button>
+            </p>
+          </div>
+        ))}
         {keySettings.length ? (
           <div className="su-observed-list">
-            {keySettings.map((k) => (
-              <div key={`${k.game}-${k.settingId}`} className="pref-item su-obs-item">
-                <div>
-                  <span className="su-obs-head">
-                    <strong>{k.label}</strong> ({gameName(k.game)}): <code>{k.display}</code>
-                  </span>
-                  <small className="pref-origin">
-                    <span className={`chip ${k.deliberate ? "chip-deliberate" : "chip-observed"}`}>{k.sourceLabel}</span>
-                  </small>
-                </div>
-                <button type="button" className="link" onClick={() => goToSetting(k.game, k.settingId)}>
-                  show
-                </button>
-              </div>
-            ))}
+            {keySettings.slice(0, MAX_OBSERVED_SHOWN).map(observedRow)}
+            {keySettings.length > MAX_OBSERVED_SHOWN ? (
+              <details className="su-recent-details">
+                <summary>More observed settings ({keySettings.length - MAX_OBSERVED_SHOWN})</summary>
+                {keySettings.slice(MAX_OBSERVED_SHOWN).map(observedRow)}
+              </details>
+            ) : null}
           </div>
         ) : null}
         {recentActions.length ? (
@@ -160,48 +178,39 @@ export function PreferencesPanel({ game }: { game: GameId }) {
 
       <section aria-label="What you asked me to remember">
         <h4>What you&apos;ve asked me to remember</h4>
-        <p className="muted">Confirmed priorities &amp; personal notes (saved via Chat or manual controls below).</p>
-        {session.length === 0 && durable.length === 0 && facts.length === 0 ? (
-          <p className="muted">Nothing explicitly saved yet. You can tell me in Chat anytime (e.g. &ldquo;Remember I prefer V for push-to-talk&rdquo;).</p>
+        {priorities.length === 0 && facts.length === 0 ? (
+          <p className="muted">Nothing saved yet. Tell me in Chat (e.g. &ldquo;Remember I prefer V for push-to-talk&rdquo;) whenever you like.</p>
         ) : null}
-        {session.map((p) => (
-          <div key={p.id} className="pref-item">
-            <div>
-              <span className={`dir dir-${p.direction}`}>
-                {p.direction === "prioritize" ? "▲" : "▼"} {p.dimensionLabel}
-              </span>
-              <small className="pref-origin">This session only{p.appliesToGame ? ` · ${gameName(p.appliesToGame)}` : ""} · {timeAgo(p.createdAt)}</small>
-            </div>
-            <button type="button" className="link" onClick={() => void removePreference(p.id)}>
-              remove
-            </button>
-          </div>
-        ))}
-        {durable.map((p) => (
+        {priorities.map((p) => (
           <div key={p.id} className="pref-item">
             <div>
               <span className={`dir dir-${p.direction}`}>
                 {p.direction === "prioritize" ? "▲" : "▼"} {p.dimensionLabel}
               </span>
               <small className="pref-origin">
-                {p.appliesToGame ? `Lasting in ${gameName(p.appliesToGame)}` : "Lasting across games"} ·{" "}
-                {p.source === "chat_explicit"
-                  ? "remembered from chat"
-                  : p.source === "chat_confirmed"
-                    ? "confirmed in chat"
-                    : p.source === "user_explicit"
-                      ? "added manually"
-                      : "profile"}{" "}
+                <ScopeChip scope={p.scope} game={p.appliesToGame} /> ·{" "}
+                {p.scope === "session"
+                  ? "from this chat"
+                  : p.source === "chat_explicit"
+                    ? "remembered from chat"
+                    : p.source === "chat_confirmed"
+                      ? "confirmed in chat"
+                      : p.source === "user_explicit"
+                        ? "added manually"
+                        : "from your profile"}{" "}
                 · {timeAgo(p.createdAt)}
               </small>
               {p.evidence.length ? (
-                <ul className="evidence">
-                  {p.evidence.slice(0, 3).map((e, i) => (
-                    <li key={i}>
-                      <span className="ev-cat">[{sourceCategoryLabel(e.sourceCategory)}]</span> {e.detail}
-                    </li>
-                  ))}
-                </ul>
+                <details className="su-recent-details">
+                  <summary>Evidence ({p.evidence.length})</summary>
+                  <ul className="evidence">
+                    {p.evidence.slice(0, 3).map((e, i) => (
+                      <li key={i}>
+                        <span className="ev-cat">[{SOURCE_CATEGORY_LABEL[e.sourceCategory ?? ""] ?? "observed"}]</span> {e.detail}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
               ) : null}
             </div>
             <button type="button" className="link" onClick={() => void removePreference(p.id)}>
@@ -214,17 +223,48 @@ export function PreferencesPanel({ game }: { game: GameId }) {
             <div>
               <strong>{f.label}:</strong> <code>{f.valueText}</code>
               <small className="pref-origin">
+                <span className="chip chip-scope is-durable">Confirmed</span>{" "}
                 {f.originGame ? `${gameName(f.originGame)} · ` : ""}
-                {f.source === "chat_explicit"
-                  ? "remembered from chat"
-                  : f.source === "seed"
-                    ? "profile"
-                    : "confirmed by you"}
+                {f.source === "chat_explicit" ? "remembered from chat" : f.source === "seed" ? "from your profile" : "confirmed by you"}
               </small>
+              {correcting?.id === f.id ? (
+                <div className="pref-row">
+                  <input
+                    type="text"
+                    className="pref-fact-input"
+                    value={correcting.value}
+                    maxLength={80}
+                    aria-label={`Correct ${f.label}`}
+                    onChange={(e) => setCorrecting({ id: f.id, value: e.target.value })}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-small"
+                    disabled={!correcting.value.trim() || correcting.value.trim() === f.valueText}
+                    onClick={() => {
+                      // Saving the same fact key + game replaces the previous value server-side.
+                      void addPersonalFact(f.originGame ?? game, f.factKey, correcting.value.trim(), f.sourceSettingId ?? undefined);
+                      setCorrecting(null);
+                    }}
+                  >
+                    Save
+                  </button>
+                  <button type="button" className="btn btn-small btn-ghost" onClick={() => setCorrecting(null)}>
+                    Cancel
+                  </button>
+                </div>
+              ) : null}
             </div>
-            <button type="button" className="link" onClick={() => void removePersonalFact(f.id)}>
-              remove
-            </button>
+            <div className="pref-item-actions">
+              {f.originGame && correcting?.id !== f.id ? (
+                <button type="button" className="link" onClick={() => setCorrecting({ id: f.id, value: f.valueText })}>
+                  correct
+                </button>
+              ) : null}
+              <button type="button" className="link" onClick={() => void removePersonalFact(f.id)}>
+                remove
+              </button>
+            </div>
           </div>
         ))}
 

@@ -77,6 +77,8 @@ export function RecommendationCard({
   const expanded = open ?? localOpen;
   const toggle = () => (onToggle ? onToggle(!expanded) : setLocalOpen(!expanded));
   const [showWhy, setShowWhy] = useState(false);
+  // `why` already states the evidence in one sentence, so the evidence list lives behind "Why this?" instead of above it.
+  const whyExtras = Boolean(card.dimensionLabel) || card.basedOn.length > 0 || (diagnostics && Boolean(card.whyOrigin));
   const resolved = card.state !== "suggested" && card.state !== "changed";
   const inspectOnly = card.kind === "inspect";
   const stateLabel =
@@ -114,12 +116,6 @@ export function RecommendationCard({
           <span className="rec-to">{card.to}</span>
         </div>
       )}
-      {card.basedOn.length ? (
-        <p className={`rec-basis ${card.crossGame ? "is-cross" : ""}`}>
-          {card.crossGame ? "↪ " : ""}Based on {card.basedOn.join("; ")}
-          {card.crossGame ? <em> — options differ between games; confirm what fits your setup.</em> : null}
-        </p>
-      ) : null}
       <div className="rec-why">
         <span className="layer-label">
           Why suggested now {diagnostics && card.whyOrigin ? <span className="rec-origin-chip">{card.whyOrigin}</span> : null}
@@ -127,7 +123,7 @@ export function RecommendationCard({
         <p>{card.why}</p>
       </div>
       <button type="button" className="rec-more" aria-expanded={expanded} onClick={toggle}>
-        {expanded ? "Hide details" : "What this setting does & trade-offs"}
+        {expanded ? "Hide details" : "Details"}
       </button>
       {expanded ? (
         <div className="rec-layers">
@@ -154,7 +150,6 @@ export function RecommendationCard({
             {card.dimensionLabel ? <li>Focus: <strong>{card.dimensionLabel}</strong></li> : null}
             {card.basedOn.map((b) => <li key={b}>Evidence: {b}</li>)}
             {diagnostics && card.whyOrigin ? <li>Origin: {card.whyOrigin}</li> : null}
-            <li>Nothing changes automatically without your action.</li>
           </ul>
         </div>
       ) : null}
@@ -166,7 +161,7 @@ export function RecommendationCard({
         {inspectOnly && onMarkChecked && !resolved ? (
           <button type="button" className="btn btn-small btn-primary" onClick={onMarkChecked}>Mark checked</button>
         ) : null}
-        <button type="button" className="btn btn-small btn-ghost" aria-expanded={showWhy} onClick={() => { onExplain?.(!showWhy); setShowWhy(!showWhy); }}>Why this?</button>
+        {whyExtras ? <button type="button" className="btn btn-small btn-ghost" aria-expanded={showWhy} onClick={() => { onExplain?.(!showWhy); setShowWhy(!showWhy); }}>Why this?</button> : null}
         {extraActions}
         {onDismiss && !resolved ? <button type="button" className="btn btn-small btn-ghost" onClick={onDismiss}>Dismiss</button> : null}
       </footer>

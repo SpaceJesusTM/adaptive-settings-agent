@@ -4,7 +4,7 @@ import { broadcastSync, subscribeSync } from "../lib/sync";
 import { gameName } from "../lib/format";
 import { useAppStore } from "../store/useAppStore";
 import { studyApi, type Attempt, type ProtocolTask, type Study, type FinishReason, type TaskStatus } from "./api";
-import { flushStudyEvents, setStudyEventsEnabled } from "./events";
+import { drainStudyEvents, hasPendingStudyEvents, setStudyEventsEnabled } from "./events";
 import { rememberedStudy, studyLink } from "./location";
 import { statusLabel, StudyControls } from "./StudyControls";
 
@@ -200,7 +200,8 @@ export function AttemptFlow({ attemptId, renderPlatform }: {
     setBusy(true);
     setError("");
     try {
-      if (reason) void flushStudyEvents();
+      // Finish (declared, cap, abandoned) waits briefly for queued UI events so a last inspection is not dropped.
+      if (reason) await drainStudyEvents();
       const state = reason ? await studyApi.finish(attemptId, reason) : await studyApi.start(attemptId);
       setAttempt(timed(state));
       if (reason && state.status !== "in_progress" && state.status !== "prepared") {
@@ -264,7 +265,12 @@ export function AttemptFlow({ attemptId, renderPlatform }: {
           </>}
           {error || fatal ? <p role="alert">{error || fatal}</p> : null}
           {expired && error ? <button className="btn" disabled={busy} onClick={() => void act("cap")}>Retry finish</button> : null}
-          <p><a href={studyLink(attempt.studyId)}>Back to study tasks</a></p>
+          <p><a href={studyLink(attempt.studyId)} onClick={(event) => {
+            if (!hasPendingStudyEvents()) return;
+            event.preventDefault();
+            const href = event.currentTarget.href;
+            void drainStudyEvents().finally(() => window.location.assign(href));
+          }}>Back to study tasks</a></p>
           {experimenter ? <StudyControls studyId={attempt.studyId} attemptId={attempt.attemptId} onUpdate={() => {
             void studyApi.attempt(attemptId).then((fresh) => setAttempt(timed(fresh))).catch((err) => setError(statusError(err)));
           }} /> : null}

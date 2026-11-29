@@ -709,6 +709,8 @@ export interface TentativeSignal {
   dimensionLabel: string;
   tentative: boolean;
   explanation: string;
+  game?: GameId;
+  evidenceSettingIds?: string[];
 }
 
 export interface RecentObservedAction {
@@ -721,7 +723,20 @@ export interface RecentObservedAction {
   summary: string;
 }
 
+/** Looking at a control is weak evidence only: it is shown as tentative and never saved as a preference. */
+export interface WeakInspection {
+  settingId: string;
+  label?: string;
+  game?: GameId;
+  sourceLabel?: string;
+  strength?: string;
+  sourceKind?: string;
+  count?: number;
+  observedAt?: string | null;
+}
+
 export interface ObservedSummary {
+  crossGameEvidence?: { weakInspections?: WeakInspection[] };
   keySettings: ObservedSetting[];
   recentActions: RecentObservedAction[];
   tentativeSignals: TentativeSignal[];

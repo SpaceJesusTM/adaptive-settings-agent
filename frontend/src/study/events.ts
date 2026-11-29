@@ -109,6 +109,35 @@ export function flushStudyEvents(): Promise<void> {
   return inFlight;
 }
 
+export function hasPendingStudyEvents() {
+  load();
+  return pending.length > 0;
+}
+
+/**
+ * Flush every queued event (not just one batch of 20) before a lifecycle request such as Finish, so an inspection made
+ * just before it is not left behind. Bounded: a failed or slow flush gives up after `timeoutMs` and never blocks Finish.
+ */
+export async function drainStudyEvents(timeoutMs = 1500): Promise<void> {
+  if (timer) {
+    clearTimeout(timer);
+    timer = undefined;
+  }
+  let giveUp: ReturnType<typeof setTimeout> | undefined;
+  const work = (async () => {
+    while (load() && pending.length) {
+      const before = pending.length;
+      await flushStudyEvents();
+      if (pending.length >= before) break; // a failed flush retries later through the normal schedule
+    }
+  })().catch(() => undefined);
+  try {
+    await Promise.race([work, new Promise<void>((resolve) => { giveUp = setTimeout(resolve, timeoutMs); })]);
+  } finally {
+    clearTimeout(giveUp);
+  }
+}
+
 if (typeof window !== "undefined") {
   window.addEventListener("pagehide", () => void flushStudyEvents());
   if (load() && pending.length) schedule();

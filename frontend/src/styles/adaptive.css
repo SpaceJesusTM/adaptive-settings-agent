@@ -560,6 +560,20 @@
 .stage-all {
   justify-self: start;
 }
+.explain-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+.cg-primary,
+.cg-assume {
+  margin: 0;
+  font-size: 12.5px;
+}
+.cg-assume {
+  color: var(--chrome-muted);
+}
 .explain-card {
   border: 1px solid #262d39;
   border-left: 3px solid #5aa5c8;
@@ -1561,4 +1575,16 @@
   .workspace > .assistant {
     flex: 0 1 45%;
   }
+}
+
+.chip-scope {
+  font-size: 11px;
+}
+.chip-scope.is-durable {
+  border-color: #3f8f6a;
+}
+.pref-item-actions {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
 }

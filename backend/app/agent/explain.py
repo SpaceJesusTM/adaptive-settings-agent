@@ -40,27 +40,26 @@ def comparison_draft(store, game: str, message: str) -> AssistantDraft | None:
     if ("fps" in text or "frame rate" in text) and ("refresh rate" in text or re.search(r"\b(?:hz|hertz)\b", text)):
         return AssistantDraft(
             intent="explain",
-            reply="FPS counts how many frames the game renders per second. Refresh rate, in hertz, counts how many "
-                  "times the display can update per second. A 240 Hz monitor can refresh 240 times per second. "
-                  "The frame rate the game produces still depends on the scene, hardware and settings.",
+            reply="FPS counts the frames the game renders each second. Refresh rate (Hz) counts how many times your display "
+                  "can update each second, so a 240 Hz monitor can show at most 240 FPS. Your actual FPS still depends on "
+                  "the scene, hardware and settings.",
         )
     if game == "cs2" and "ambient occlusion" in text and ("cast shadow" in text or "dynamic shadow" in text
                                                           or ("shadow" in text and "player" in text)):
         setting_ids = ["cs2.video.ambient_occlusion", "cs2.video.dynamic_shadows"]
-        summary = ("Ambient occlusion adds shading near contacts and in crevices, helping surfaces look less flat. "
-                   "Dynamic Shadows determines which light sources make moving objects cast shadows. "
-                   "Player shadows can be a visibility cue indoors, while ambient occlusion mainly adds depth and rendering work.")
+        summary = ("Ambient Occlusion shades contacts and crevices so surfaces look less flat. Dynamic Shadows decides which "
+                   "light sources make moving objects, such as players, cast shadows. Player shadows can be a visibility cue "
+                   "indoors; ambient occlusion mainly adds depth and GPU work.")
     elif "texture quality" in text and "anisotropic filtering" in text and game == "valorant":
         setting_ids = ["val.video.texture_quality", "val.video.anisotropic_filtering"]
-        summary = ("Texture Quality changes the detail stored in a surface texture. Anisotropic Filtering keeps a texture "
-                   "clear when you see it at a steep angle, such as looking along a floor. Filtering can preserve that detail "
-                   "on screen, while a higher texture setting supplies more detail to begin with.")
+        summary = ("Texture Quality sets how much detail a surface texture stores. Anisotropic Filtering keeps that detail "
+                   "clear at steep viewing angles, such as along a floor: textures supply the detail, filtering preserves it on screen.")
     elif game == "cs2" and "global shadow" in text and "dynamic shadow" in text:
         setting_ids = ["cs2.video.global_shadow_quality", "cs2.video.dynamic_shadows"]
         summary = (
-            "Global Shadow Quality adjusts how shadows look. Dynamic Shadows controls which light sources "
-            "produce shadows for moving objects such as players. Sun Only can reduce graphics work, "
-            "but fewer indoor player shadows can remove a useful visibility cue."
+            "Global Shadow Quality changes how shadows look. Dynamic Shadows controls which light sources make moving "
+            "objects, such as players, cast shadows. Sun Only saves GPU work, but fewer indoor player shadows can remove "
+            "a visibility cue."
         )
     else:
         return None
@@ -95,9 +94,10 @@ def pending_status_draft(store, game: str, message: str) -> AssistantDraft | Non
     targets = list(dict.fromkeys(
         display_value(setting, loads(row["edited_value_json"] or row["proposed_value_json"])) for row in rows
     ))
-    reply = f"The current value for {setting.exactLabel} is {current}. "
+    # Keep current (committed) and proposed (staged, not applied) values distinct and short.
+    reply = f"{setting.exactLabel} is currently {current}. "
     if targets:
-        reply += f"The review tray shows {', '.join(targets)} as pending. Apply commits a selected proposal."
+        reply += f"Staged in Changes but not applied yet: {', '.join(targets)}."
     else:
-        reply += "There is no pending proposal for this setting."
+        reply += "Nothing is staged for it."
     return AssistantDraft(intent="explain", reply=reply, navigate_to=setting.id)

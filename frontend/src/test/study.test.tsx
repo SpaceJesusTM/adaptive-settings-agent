@@ -91,6 +91,69 @@ describe("study orchestration", () => {
     expect(JSON.parse(String(finish?.body)).reason).toBe("cap");
   });
 
+  it("flushes queued UI events before the finish request, and a failed or hung flush never blocks Finish", async () => {
+    window.history.replaceState(null, "", "/?study=study-test&attempt=attempt-test");
+    for (const events of ["ok", "fail", "hang"] as const) {
+      const fetch = mockFlow("in_progress");
+      const flow_ = fetch.getMockImplementation()!;
+      const order: string[] = [];
+      let release: () => void = () => undefined;
+      fetch.mockImplementation(async (path: string, options: RequestInit) => {
+        if (path.endsWith("/events")) {
+          order.push("events");
+          if (events === "hang") return new Promise<Response>((resolve) => { release = () => resolve(Response.json({}, { status: 503 })); });
+          if (events === "fail") return Response.json({}, { status: 503 });
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          order.push("events-done");
+          return Response.json({ accepted: 1, duplicates: 0 });
+        }
+        if (path.endsWith("/finish")) order.push("finish");
+        return flow_(path, options);
+      });
+      const view = render(flow());
+      await screen.findByRole("button", { name: "Simulator control" });
+      trackStudyEvent("setting_inspected", {}, { settingId: "val.video.bloom" });
+      fireEvent.click(screen.getByRole("button", { name: "I'm done" }));
+      fireEvent.click(screen.getByRole("button", { name: "Confirm finish" }));
+      expect(await screen.findByRole("heading", { name: "Task finished" }, { timeout: 3000 })).toBeVisible();
+      expect(order).toEqual(events === "ok" ? ["events", "events-done", "finish"] : ["events", "finish"]);
+      release(); // let the module-level in-flight batch settle so it cannot leak into later tests
+      await flushStudyEvents();
+      view.unmount();
+      window.sessionStorage.clear();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("flushes events still queued when leaving through Back to study tasks", async () => {
+    window.history.replaceState(null, "", "/?study=study-test&attempt=attempt-test");
+    const fetch = mockFlow("in_progress");
+    const flow_ = fetch.getMockImplementation()!;
+    let eventsOk = false;
+    const posted: string[] = [];
+    fetch.mockImplementation(async (path: string, options: RequestInit) => {
+      if (path.endsWith("/events")) {
+        if (!eventsOk) return Response.json({}, { status: 503 });
+        posted.push("events");
+        return Response.json({ accepted: 1, duplicates: 0 });
+      }
+      return flow_(path, options);
+    });
+    const assign = vi.fn();
+    vi.stubGlobal("location", { ...window.location, assign });
+    render(flow());
+    await screen.findByRole("button", { name: "Simulator control" });
+    trackStudyEvent("setting_inspected", {}, { settingId: "val.video.bloom" });
+    fireEvent.click(screen.getByRole("button", { name: "I'm done" }));
+    fireEvent.click(screen.getByRole("button", { name: "Confirm finish" }));
+    const back = await screen.findByRole("link", { name: "Back to study tasks" });
+    eventsOk = true;
+    expect(fireEvent.click(back)).toBe(false); // navigation is held until the queue has been flushed
+    await waitFor(() => expect(assign).toHaveBeenCalled());
+    expect(posted).toEqual(["events"]);
+    window.sessionStorage.clear();
+  });
+
   it("freezes controls on an attempt_not_active conflict even while the status reload is stale", async () => {
     window.history.replaceState(null, "", "/?study=study-test&attempt=attempt-test");
     mockFlow("in_progress");

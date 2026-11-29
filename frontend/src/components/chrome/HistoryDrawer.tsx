@@ -37,7 +37,7 @@ export function HistoryDrawer() {
           <div>
             <strong>Change history · {gameName(game)}</strong>
             <small>
-              Inspect what changed, why it was suggested (when recorded), Undo the most recent change, or restage an editable draft safely.
+              What changed and why. Undo a change or restage it as a draft — nothing applies until you confirm.
             </small>
           </div>
           <button type="button" className="sc-close" aria-label="Close history" onClick={() => setOpen(false)}>

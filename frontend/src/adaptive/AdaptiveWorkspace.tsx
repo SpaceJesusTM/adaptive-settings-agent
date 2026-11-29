@@ -104,7 +104,7 @@ function ItemRow({
             Show in settings
           </button>
           <button type="button" className="link" aria-expanded={showDetails} onClick={() => setShowDetails((d) => !d)}>
-            {showDetails ? "Hide details" : "What it does & trade-offs"}
+            {showDetails ? "Hide details" : "Details"}
           </button>
         </div>
         {showDetails ? (
