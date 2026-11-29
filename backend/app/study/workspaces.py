@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import os
 import subprocess
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -24,6 +25,7 @@ from .scoring import score_attempt
 WORKSPACE_HEADER = "X-GamePlan-Workspace"
 ACTOR_HEADER = "X-GamePlan-Actor"
 WINDOW_HEADER = "X-GamePlan-Client-Window"
+INITIATOR_HEADER = "X-GamePlan-Initiator"
 OPEN = {"prepared", "in_progress"}
 # A timed-out attempt's committed final state is a valid source (labelled `sourceStatus`); an abandoned one only by override.
 SOURCE_STATUSES = ("completed", "timed_out")
@@ -39,6 +41,11 @@ class ExperimenterRequired(DomainError):
 
 def actor_for(request):
     return "experimenter" if request.headers.get(ACTOR_HEADER) == "experimenter" else "participant"
+
+
+def is_auto(request):
+    """True for requests the client made on its own (polling, follow-up refreshes), with no participant gesture."""
+    return request.headers.get(INITIATOR_HEADER, "").lower() == "auto"
 
 
 def require_experimenter(request):
@@ -177,33 +184,52 @@ class WorkspaceManager:
             {key: task[key] for key in PUBLIC_TASK_FIELDS} for task in self.tasks.values()
         ]}
 
+    def build_identity(self):
+        """The build commit and where it came from: git, then GAMEPLAN_BUILD_ID, then BUILD_INFO, else unknown."""
+        root = self.default.settings.project_root
+        try:
+            commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, check=True,
+                                    capture_output=True, text=True, timeout=3).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            commit = ""
+        if commit:
+            return commit, "git"
+        if env := os.environ.get("GAMEPLAN_BUILD_ID", "").strip():
+            return env[:200], "env:GAMEPLAN_BUILD_ID"
+        try:
+            info = (root / "BUILD_INFO").read_text(encoding="utf-8").strip()
+        except OSError:
+            info = ""
+        if info:
+            return info.splitlines()[0][:200], "file:BUILD_INFO"
+        return "unknown", "unknown"
+
     def manifest(self):
         settings = self.default.settings
-        try:
-            commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=settings.project_root, check=True,
-                                    capture_output=True, text=True, timeout=3).stdout.strip() or "unknown"
-        except (OSError, subprocess.SubprocessError):
-            commit = "unknown"
+        commit, build_source = self.build_identity()
         scenarios = {task["scenario"] for task in self.tasks.values()}
         study_dir = settings.project_root / "data" / "study"
         hashes = {name: hashlib.sha256((study_dir / name).read_bytes()).hexdigest()
                   for name in ("protocol_v1.json", "rubric_v1.json")}
         return {"protocolVersion": self.protocol["version"], "rubricVersion": self.rubric["version"],
-                "gitCommit": commit, "definitionHashes": hashes, "modelTag": settings.ollama_model or None,
+                "gitCommit": commit, "buildSource": build_source, "definitionHashes": hashes, "modelTag": settings.ollama_model or None,
                 "AGENT_REASONING_MODE": settings.agent_reasoning_mode,
                 "AGENT_DISCOVERY_POLICY": settings.agent_discovery_policy,
                 "storeChatHistory": settings.store_chat_history,
                 "scenarios": {s: {"simulatedHardware": {**DEFAULT_HARDWARE, **load_scenario(settings.scenario_dir, s).get("hardware", {})}}
                               for s in sorted(scenarios)}}
 
-    def create_study(self, participant_id, notes):
+    def create_study(self, participant_id, notes, data_kind="participant"):
+        if data_kind not in repository.DATA_KINDS:
+            raise Invalid("Unknown data kind.")
         study_id = new_id("study")
         at = stamp()
-        manifest = self.manifest()
+        manifest = {**self.manifest(), "dataKind": data_kind}
         workspace = Workspace(study_id)
         with self.repo.connect(write=True) as conn:
-            conn.execute("INSERT INTO studies VALUES (?,?,?,?,?)",
-                         (study_id, participant_id, self.protocol["version"], at, dumps(manifest)))
+            conn.execute("INSERT INTO studies(study_id, participant_id, protocol_version, created_at, manifest_json, data_kind) "
+                         "VALUES (?,?,?,?,?,?)",
+                         (study_id, participant_id, self.protocol["version"], at, dumps(manifest), data_kind))
             record_event(conn, workspace, event_type="study_created", actor="experimenter", source="lifecycle", ts=at)
         if notes:
             self.add_note(study_id, None, None, "note", notes)
@@ -219,7 +245,8 @@ class WorkspaceManager:
     def study_view(self, study_id, *, experimenter=False):
         study = self.study(study_id)
         view = dict(studyId=study_id, participantId=study["participant_id"], protocolVersion=study["protocol_version"],
-                    createdAt=study["created_at"], freeWorkspaceId=f"free:{study_id}", tasks=[])
+                    createdAt=study["created_at"], dataKind=study["data_kind"],
+                    freeWorkspaceId=f"free:{study_id}", tasks=[])
         attempts = self.repo.rows("SELECT * FROM attempts WHERE study_id = ? ORDER BY rowid", (study_id,))
         unavailable_tasks = {row["task_id"] for row in self.repo.rows(
             "SELECT task_id FROM task_unavailability WHERE study_id = ? AND cleared_at IS NULL", (study_id,)
@@ -307,7 +334,7 @@ class WorkspaceManager:
         return {
             event_id: row["actor"]
             for row in self.repo.rows(
-                "SELECT actor, payload_json FROM study_events WHERE attempt_id = ? AND source = 'api' ORDER BY seq",
+                "SELECT actor, payload_json FROM study_events WHERE attempt_id = ? AND source IN ('api', 'client_auto') ORDER BY seq",
                 (attempt_id,),
             )
             for event_id in loads(row["payload_json"]).get("changeEventIds", [])

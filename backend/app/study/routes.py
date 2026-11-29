@@ -20,6 +20,7 @@ from .workspaces import (WINDOW_HEADER, WORKSPACE_HEADER, Workspace, actor_for,
 router = APIRouter(prefix="/api/study", tags=["study"])
 Identifier = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+DataKind = Literal["participant", "simulated_rehearsal", "developer"]
 FinishReason = Literal["declared", "cap", "abandoned", "experimenter_stop"]
 NoteKind = Literal["note", "hint", "intervention", "interruption", "prompted_discovery", "navigation_probe"]
 Timestamp = Annotated[str, StringConstraints(strip_whitespace=True, min_length=10, max_length=40)]
@@ -28,6 +29,7 @@ Timestamp = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 class StudyCreate(BaseModel):
     participantId: Identifier
     notes: Text | None = None
+    dataKind: DataKind = "participant"
 
 
 class Prepare(BaseModel):
@@ -57,6 +59,7 @@ class ClientEvent(BaseModel):
     settingId: Identifier | None = None
     correlationId: Identifier | None = None
     clientWindowId: Identifier | None = None
+    initiator: Literal["auto"] | None = None
 
 
 class ClientQueueMeta(BaseModel):
@@ -102,7 +105,7 @@ def protocol(request: Request):
 @router.post("/studies")
 def create_study(body: StudyCreate, request: Request):
     require_experimenter(request)
-    return _manager(request).create_study(body.participantId, body.notes)
+    return _manager(request).create_study(body.participantId, body.notes, body.dataKind)
 
 
 @router.get("/studies")
@@ -110,7 +113,7 @@ def list_studies(request: Request):
     require_experimenter(request)
     return [
         dict(studyId=row["study_id"], participantId=row["participant_id"],
-             protocolVersion=row["protocol_version"], createdAt=row["created_at"])
+             protocolVersion=row["protocol_version"], createdAt=row["created_at"], dataKind=row["data_kind"])
         for row in _manager(request).repo.rows("SELECT * FROM studies ORDER BY rowid")
     ]
 
@@ -224,7 +227,9 @@ async def events(body: EventBatch, request: Request):
                 if late[item.workspaceId]:
                     payload = {**payload, "receivedAfterFinish": True}
                 accepted += record_event(
-                    conn, workspaces[item.workspaceId], event_type=item.type, actor=actor, source="ui",
+                    conn, workspaces[item.workspaceId], event_type=item.type,
+                    actor="system" if item.initiator == "auto" else actor,
+                    source="client_auto" if item.initiator == "auto" else "ui",
                     client_window_id=item.clientWindowId or request.headers.get(WINDOW_HEADER, "")[:120] or None,
                     setting_id=item.settingId, correlation_id=item.correlationId, payload=payload,
                     client_ts=item.clientTs, client_event_id=item.clientEventId,
@@ -271,7 +276,7 @@ async def get_export(studyId: str, request: Request):
 
 
 @router.get("/studies/{studyId}/export.csv")
-async def get_csv(studyId: str, request: Request, table: Literal["attempts", "events", "scores"]):
+async def get_csv(studyId: str, request: Request, table: Literal["attempts", "events", "scores", "proposalLedger"]):
     data = await get_export(studyId, request)
     return Response(export_csv(data, table), media_type="text/csv",
                     headers={"Content-Disposition": f'attachment; filename="gameplan-{studyId}-{table}.csv"'})

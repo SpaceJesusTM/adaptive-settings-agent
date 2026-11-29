@@ -36,9 +36,11 @@ export interface StudyTask {
   attempts?: Pick<Attempt, "attemptId" | "status">[];
   currentAttemptId?: string | null;
 }
+export type DataKind = "participant" | "simulated_rehearsal" | "developer";
 export interface StudySummary {
   studyId: string;
   participantId: string;
+  dataKind?: DataKind;
 }
 export interface Study extends StudySummary {
   freeWorkspaceId: string;
@@ -54,7 +56,8 @@ const attemptPath = (attempt: string) => `${base}/attempts/${id(attempt)}`;
 export const studyApi = {
   protocol: () => request<{ version: string; tasks: ProtocolTask[] }>("GET", `${base}/protocol`),
   list: () => request<StudySummary[]>("GET", `${base}/studies`, undefined, exp),
-  create: (participantId: string) => request<Study>("POST", `${base}/studies`, { participantId }, exp),
+  create: (participantId: string, dataKind: DataKind = "participant") =>
+    request<Study>("POST", `${base}/studies`, { participantId, dataKind }, exp),
   get: (study: string, experimenter = false) => request<Study>("GET", studyPath(study), undefined, experimenter ? exp : { actor: "participant" }),
   prepare: (study: string, task: string, options: { reason?: string; sourceAttemptOverride?: string | boolean } = {}, experimenter = false) =>
     request<Attempt>("POST", `${studyPath(study)}/tasks/${id(task)}/attempts`, options, experimenter ? exp : { actor: "participant" }),

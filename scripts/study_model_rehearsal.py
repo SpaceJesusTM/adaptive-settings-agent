@@ -197,7 +197,7 @@ class Rehearsal:
             for task in protocol["tasks"])
         protocol = {task["taskId"]: task for task in protocol["tasks"]}
         rubric = load("data/study/rubric_v1.json")["tasks"]
-        study = self.call("POST", STUDIES, {"participantId": "R01",
+        study = self.call("POST", STUDIES, {"participantId": "R01", "dataKind": "simulated_rehearsal",
                            "notes": f"Scripted rehearsal using synthetic actions, {self.mode} reasoning."}, experimenter=True)
         self.study_path = f"{STUDIES}/{study['studyId']}"
         self.log["study"] = study

@@ -81,6 +81,7 @@ export function SliderControl({ setting, value, disabled, onChange, labelId }: C
     }
   }, [committed, dec]);
 
+  // One interaction, one write: Enter then blur, or pointer-up then key-up, must not submit the same value twice.
   const commit = (n: number) => {
     dirty.current = false;
     if (Number.isNaN(n)) {
@@ -99,14 +100,14 @@ export function SliderControl({ setting, value, disabled, onChange, labelId }: C
       <input className="ctl-slider-value" type="text" inputMode="decimal" aria-labelledby={labelId}
         aria-label={`${setting.exactLabel} value`} value={text} disabled={disabled}
         onChange={(e) => { dirty.current = true; setText(e.target.value); }}
-        onBlur={() => commit(Number(text))}
+        onBlur={() => dirty.current && commit(Number(text))}
         onKeyDown={(e) => { if (e.key === "Enter") commit(Number(text)); }} />
       <input className="ctl-slider-range" type="range" min={min} max={max} step={step} value={local} disabled={disabled}
         aria-labelledby={labelId}
         style={{ ["--fill" as string]: `${((local - min) / (max - min || 1)) * 100}%` }}
         onChange={(e) => { dirty.current = true; setLocal(Number(e.target.value)); setText(Number(e.target.value).toFixed(dec)); }}
-        onPointerUp={(e) => commit(Number((e.target as HTMLInputElement).value))}
-        onKeyUp={(e) => commit(Number((e.target as HTMLInputElement).value))}
+        onPointerUp={(e) => dirty.current && commit(Number((e.target as HTMLInputElement).value))}
+        onKeyUp={(e) => dirty.current && commit(Number((e.target as HTMLInputElement).value))}
         onBlur={(e) => dirty.current && commit(Number(e.target.value))} />
       {percent ? <span className="ctl-slider-suffix">%</span> : setting.unit && setting.unit !== "%" ? <span className="ctl-slider-suffix">{setting.unit}</span> : null}
       {!setting.rangeVerified && (

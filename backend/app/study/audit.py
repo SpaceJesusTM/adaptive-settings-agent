@@ -13,7 +13,7 @@ from ..domain.db import loads
 from ..domain.errors import Conflict, DomainError, NotFound
 from .fixtures import change_cursor, changes_between
 from .repository import record_event, stamp
-from .workspaces import WINDOW_HEADER, WORKSPACE_HEADER, actor_for
+from .workspaces import WINDOW_HEADER, WORKSPACE_HEADER, actor_for, is_auto
 
 MUTATING = {"POST", "PUT", "PATCH", "DELETE"}
 CAPTURE_BYTES = 24_000
@@ -187,6 +187,10 @@ class StudyAuditMiddleware:
 
     @staticmethod
     def _record(manager, workspace, services, request, request_body, response_body, status, cursor, at, actor):
+        # Client-initiated automatic requests are system activity so effort counts can exclude them.
+        source = "api"
+        if is_auto(request):
+            actor, source = "system", "client_auto"
         keep_chat = services.settings.store_chat_history
         body = request_body.summary(keep_chat=keep_chat)
         response = response_body.summary(keep_chat=keep_chat)
@@ -212,7 +216,7 @@ class StudyAuditMiddleware:
         correlation = next((value[:120] for value in correlations if isinstance(value, str) and value), None)
         with manager.repo.connect(write=True) as conn:
             record_event(
-                conn, workspace, event_type="api_request", actor=actor, source="api", ts=at,
+                conn, workspace, event_type="api_request", actor=actor, source=source, ts=at,
                 client_window_id=request.headers.get(WINDOW_HEADER, "")[:120] or None,
                 correlation_id=correlation,
                 setting_id=single["setting_id"] if single else None,

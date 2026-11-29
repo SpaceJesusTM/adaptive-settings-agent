@@ -65,7 +65,7 @@ def run_rehearsal(database_dir):
 
     with TestClient(create_app(build_services(settings, model_factory=unexpected_model))) as client:
         study = json_ok(client.post(STUDIES, headers=EXPERIMENTER, json={
-            "participantId": "SCRIPTED-REHEARSAL", "notes": "Scripted rehearsal using synthetic actions and a disposable database.",
+            "participantId": "SCRIPTED-REHEARSAL", "dataKind": "simulated_rehearsal", "notes": "Scripted rehearsal using synthetic actions and a disposable database.",
         }))
         study_path = f"{STUDIES}/{study['studyId']}"
         for task_id, (game, values) in TASKS.items():
@@ -87,7 +87,6 @@ def run_rehearsal(database_dir):
                                     json={"clientRequestId": "scripted-b4-undo"}))
             json_ok(client.post(f"{path}/finish", json={**WINDOW, "reason": "declared"}))
         export = json_ok(client.get(f"{study_path}/export", headers=EXPERIMENTER))
-        export["manifest"]["dataKind"] = "scripted_rehearsal"
         return export
 
 
@@ -124,12 +123,18 @@ def main():
     utf8_stdout()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, help="Export JSON path (default: a new directory under the system temp directory)")
+    parser.add_argument("--keep-db", type=Path, help="Keep the rehearsal's simulator databases in this directory so "
+                        "scripts/verify_study_export.py can check the export against them (default: discarded)")
     args = parser.parse_args()
     bootstrap_backend_imports()
     out = args.out or Path(mkdtemp(prefix="gameplan-scripted-rehearsal-")) / "study-export.json"
     try:
-        with TemporaryDirectory(prefix="gameplan-rehearsal-db-") as database_dir:
-            export = run_rehearsal(Path(database_dir))
+        if args.keep_db:
+            args.keep_db.mkdir(parents=True, exist_ok=True)
+            export = run_rehearsal(args.keep_db.resolve())
+        else:
+            with TemporaryDirectory(prefix="gameplan-rehearsal-db-") as database_dir:
+                export = run_rehearsal(Path(database_dir))
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(export, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         validate(json.loads(out.read_text(encoding="utf-8")))

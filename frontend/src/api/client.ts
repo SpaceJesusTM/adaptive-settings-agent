@@ -35,6 +35,9 @@ export class ApiError extends Error {
   }
 }
 
+export const INITIATOR_HEADER = "X-GamePlan-Initiator";
+export const AUTO = { initiator: "auto" } as const;
+
 let experimenter = () => false;
 export function setExperimenterHeader(getMode: () => boolean) {
   experimenter = getMode;
@@ -42,7 +45,7 @@ export function setExperimenterHeader(getMode: () => boolean) {
 
 export async function request<T>(
   method: string, path: string, body?: unknown,
-  options?: { actor?: "participant" | "experimenter"; keepalive?: boolean },
+  options?: { actor?: "participant" | "experimenter"; keepalive?: boolean; initiator?: "auto" },
 ): Promise<T> {
   const headers: Record<string, string> = {};
   const workspace = workspaceId();
@@ -53,6 +56,8 @@ export async function request<T>(
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const actor = options?.actor ?? (experimenter() ? "experimenter" : undefined);
   if (actor) headers["X-GamePlan-Actor"] = actor;
+  // Requests the client makes without a participant gesture (polling, follow-up refreshes) are logged as system activity.
+  if (options?.initiator) headers[INITIATOR_HEADER] = options.initiator;
   let res: Response;
   try {
     res = await fetch(path, {
@@ -100,7 +105,7 @@ export const api = {
   updateSession: (patch: Partial<Pick<Session, "condition" | "selectedGame" | "adaptationEnabled" | "aiMode">>) =>
     request<Session>("PUT", "/api/session", patch),
   catalog: (game: GameId) => request<Catalog>("GET", `/api/games/${game}/catalog`),
-  state: (game: GameId) => request<GameState>("GET", `/api/games/${game}/state`),
+  state: (game: GameId, auto = false) => request<GameState>("GET", `/api/games/${game}/state`, undefined, auto ? AUTO : undefined),
   search: (game: GameId, q: string) => request<SearchHit[]>("GET", `/api/games/${game}/search?q=${encodeURIComponent(q)}`),
   changeSetting: (game: GameId, settingId: string, value: Value, expectedRevision?: number) =>
     request<HistoryBatch>("PUT", `/api/games/${game}/settings/${encodeURIComponent(settingId)}`, {
@@ -117,8 +122,8 @@ export const api = {
     request<{ pins: string[] }>("PUT", `/api/games/${game}/pins/${encodeURIComponent(settingId)}`, { on }),
   setLock: (game: GameId, settingId: string, on: boolean) =>
     request<{ locks: string[] }>("PUT", `/api/games/${game}/locks/${encodeURIComponent(settingId)}`, { on }),
-  proposals: (game: GameId, status?: string) =>
-    request<Proposal[]>("GET", `/api/games/${game}/proposals${status ? `?status=${status}` : ""}`),
+  proposals: (game: GameId, status?: string, auto = false) =>
+    request<Proposal[]>("GET", `/api/games/${game}/proposals${status ? `?status=${status}` : ""}`, undefined, auto ? AUTO : undefined),
   createProposal: (body: {
     game: GameId;
     source: "ai" | "fallback" | "rules";
@@ -165,13 +170,15 @@ export const api = {
       "GET",
       `/api/valorant/crosshair/profiles/${encodeURIComponent(profileId)}/export`,
     ),
-  run: (runId: string) => request<RunStatus>("GET", `/api/chat/runs/${runId}`),
+  run: (runId: string) => request<RunStatus>("GET", `/api/chat/runs/${runId}`, undefined, AUTO),
   cancelRun: (runId: string) => request<RunStatus>("POST", `/api/chat/runs/${runId}/cancel`),
-  thread: (game: GameId) => request<ChatMessage[]>("GET", `/api/games/${game}/chat`),
+  thread: (game: GameId, auto = false) => request<ChatMessage[]>("GET", `/api/games/${game}/chat`, undefined, auto ? AUTO : undefined),
   clearThread: (game: GameId) => request<{ ok: boolean }>("DELETE", `/api/games/${game}/chat`),
   traces: (game?: GameId) => request<RunStatus[]>("GET", `/api/traces${game ? `?game=${game}` : ""}`),
-  relevantNow: (game: GameId) => request<RelevantNowSet>("GET", `/api/games/${game}/relevant-now`),
-  refreshRelevantNow: (game: GameId) => request<RelevantNowSet>("POST", `/api/games/${game}/relevant-now/refresh`),
+  relevantNow: (game: GameId, auto = false) =>
+    request<RelevantNowSet>("GET", `/api/games/${game}/relevant-now`, undefined, auto ? AUTO : undefined),
+  refreshRelevantNow: (game: GameId, auto = false) =>
+    request<RelevantNowSet>("POST", `/api/games/${game}/relevant-now/refresh`, undefined, auto ? AUTO : undefined),
   dismissCard: (game: GameId, settingId: string, reason?: string) =>
     request<RelevantNowSet>("POST", `/api/games/${game}/relevant-now/dismiss`, { settingId, reason }),
   markDiscoverChecked: (game: GameId, checkId: string) =>
@@ -181,7 +188,8 @@ export const api = {
   contextEventTypes: () => request<ContextEventType[]>("GET", "/api/context-events"),
   setContextEvent: (game: GameId, eventType: string | null) =>
     request<RelevantNowSet>("POST", "/api/context-events", { game, eventType }),
-  profile: (game?: GameId) => request<Profile>("GET", `/api/profile${game ? `?game=${game}` : ""}`),
+  profile: (game?: GameId, auto = false) =>
+    request<Profile>("GET", `/api/profile${game ? `?game=${game}` : ""}`, undefined, auto ? AUTO : undefined),
   addPreference: (body: {
     dimension: string;
     direction: "prioritize" | "deprioritize";

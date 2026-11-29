@@ -204,6 +204,7 @@ export function AttemptFlow({ attemptId, renderPlatform }: {
       if (reason) await drainStudyEvents();
       const state = reason ? await studyApi.finish(attemptId, reason) : await studyApi.start(attemptId);
       setAttempt(timed(state));
+      if (!reason && state.status === "in_progress") useAppStore.getState().resetNavForStudyStart();
       if (reason && state.status !== "in_progress" && state.status !== "prepared") {
         broadcastSync({ type: "study_attempt_finished", attemptId });
       }

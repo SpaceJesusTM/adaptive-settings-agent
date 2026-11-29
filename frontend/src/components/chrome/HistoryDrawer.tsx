@@ -3,6 +3,7 @@ import type { HistoryBatch } from "../../api/types";
 import { gameName, timeAgo } from "../../lib/format";
 import { useAppStore } from "../../store/useAppStore";
 import { sessionHistory } from "../../store/features";
+import { trackStudyEvent } from "../../study/events";
 
 function batchTitle(batch: HistoryBatch) {
   const proposed = batch.originalProposalCount;
@@ -78,7 +79,13 @@ export function HistoryDrawer() {
                 {batchTitle(b) ? <div className="history-label">{batchTitle(b)}</div> : null}
 
                 {b.discoverCard ? (
-                  <details className="history-review">
+                  <details className="history-review" onToggle={(e) => {
+                    if (!(e.currentTarget as HTMLDetailsElement).open) return;
+                    trackStudyEvent("history_entry_reviewed", {
+                      game, batchId: b.batchId, entryType: b.entryType ?? "change_batch", cardId: b.discoverCard?.cardId,
+                      action: b.entryType === "discover_inspection" ? "revisit" : "review",
+                    }, { settingId: b.discoverCard?.settingId, correlationId: b.batchId });
+                  }}>
                     <summary>{b.entryType === "discover_inspection" ? "Review / Revisit" : "Review original Discover card"}</summary>
                     <p>{b.discoverCard.path}</p>
                     <p>{b.entryType === "discover_inspection" ? "At inspection" : "When suggested"} · {b.discoverCard.inspectedDisplay ?? b.discoverCard.currentDisplay}</p>
@@ -87,6 +94,8 @@ export function HistoryDrawer() {
                     {b.discoverCard.whatItDoes ? <p>{b.discoverCard.whatItDoes}</p> : null}
                     {b.discoverCard.basedOn?.length ? <ul>{b.discoverCard.basedOn.map((evidence) => <li key={evidence}>{evidence}</li>)}</ul> : null}
                     {b.entryType === "discover_inspection" ? <button type="button" className="btn btn-small" onClick={() => {
+                      trackStudyEvent("history_entry_show_in_settings", { game, batchId: b.batchId, cardId: b.discoverCard!.cardId },
+                        { settingId: b.discoverCard!.settingId, correlationId: b.batchId });
                       setOpen(false);
                       requestFocusInMainWindow(game, b.discoverCard!.settingId, "history");
                     }}>Show in settings</button> : null}
@@ -155,7 +164,10 @@ export function HistoryDrawer() {
 
                 {b.entryType !== "discover_inspection" ? <div className="history-actions">
                   {b.undoable ? (
-                    <button type="button" className="btn btn-small" onClick={() => void undo(b)}>
+                    <button type="button" className="btn btn-small" onClick={() => {
+                      trackStudyEvent("history_undo_clicked", { game, batchId: b.batchId, source: b.source }, { correlationId: b.batchId });
+                      void undo(b);
+                    }}>
                       Undo
                     </button>
                   ) : !b.undoneByBatchId ? (
@@ -169,7 +181,10 @@ export function HistoryDrawer() {
                       type="button"
                       className="btn btn-small btn-ghost"
                       title="Open an editable draft with these target values in Changes (nothing changes until you apply)"
-                      onClick={() => void restageHistoryBatch(b)}
+                      onClick={() => {
+                        trackStudyEvent("history_restage_clicked", { game, batchId: b.batchId, source: b.source }, { correlationId: b.batchId });
+                        void restageHistoryBatch(b);
+                      }}
                     >
                       Review &amp; restage
                     </button>

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { studyApi, type FinishReason, type NoteKind, type ProtocolTask, type Study, type StudySummary } from "./api";
+import { studyApi, type DataKind, type FinishReason, type NoteKind, type ProtocolTask, type Study, type StudySummary } from "./api";
 import { broadcastSync } from "../lib/sync";
 import { useAppStore } from "../store/useAppStore";
 import { rememberedStudy, studyLink, workspaceId } from "./location";
@@ -33,6 +33,7 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
   const [study, setStudy] = useState<Study | null>(null);
   const [tasks, setTasks] = useState<ProtocolTask[]>([]);
   const [participant, setParticipant] = useState("");
+  const [dataKind, setDataKind] = useState<DataKind>("participant");
   const [taskId, setTaskId] = useState("");
   const [selectedAttempt, setSelectedAttempt] = useState(attemptId ?? "");
   const [reason, setReason] = useState("");
@@ -109,16 +110,22 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
         <form className="sc-row" onSubmit={(event) => {
           event.preventDefault();
           void run(async () => {
-            const created = await studyApi.create(participant.trim());
+            const created = await studyApi.create(participant.trim(), dataKind);
             setStudy(created);
             rememberedStudy(created.participantId, created.studyId);
             setStudies(await studyApi.list());
             setSelectedAttempt("");
             clearSetup();
             setParticipant("");
+            setDataKind("participant");
           });
         }}>
           <label>Participant ID <input value={participant} onChange={(event) => setParticipant(event.target.value)} placeholder="P01" required /></label>
+          <label>Data kind (recorded in every export row) <select value={dataKind} required onChange={(event) => setDataKind(event.target.value as DataKind)}>
+            <option value="participant">Real participant</option>
+            <option value="simulated_rehearsal">Simulated rehearsal (not a participant)</option>
+            <option value="developer">Developer / testing</option>
+          </select></label>
           <button className="btn" disabled={!participant.trim()}>Create participant</button>
         </form>
         <div className="sc-row">
@@ -134,7 +141,7 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
             });
           }}>
             <option value="">Select…</option>
-            {studies.map((item) => <option key={item.studyId} value={item.studyId}>{item.participantId}</option>)}
+            {studies.map((item) => <option key={item.studyId} value={item.studyId}>{item.participantId}{item.dataKind && item.dataKind !== "participant" ? ` (${item.dataKind})` : ""}</option>)}
           </select></label>
           {study ? <a className="btn" href={studyLink(study.studyId)} onClick={() => setExperimenterMode(false)}>Open participant tasks</a> : null}
         </div>
@@ -236,7 +243,7 @@ export function StudyControls({ studyId, attemptId, onUpdate }: {
               <button type="button" className="btn" onClick={() => void run(async () =>
                 download(`gameplan-${study.participantId}.json`, JSON.stringify(await studyApi.export(study.studyId), null, 2), "application/json"))}>Download complete JSON</button>
               <label>CSV table <select value={table} onChange={(event) => setTable(event.target.value)}>
-                <option value="attempts">Attempts</option><option value="events">Events</option><option value="scores">Scores</option>
+                <option value="attempts">Attempts</option><option value="events">Events</option><option value="scores">Scores</option><option value="proposalLedger">Proposal ledger</option>
               </select></label>
               <button type="button" className="btn" onClick={() => void run(async () =>
                 download(`gameplan-${study.participantId}-${table}.csv`, String(await studyApi.export(study.studyId, table)), "text/csv"))}>Download CSV</button>

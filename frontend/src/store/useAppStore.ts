@@ -157,6 +157,7 @@ interface AppState {
   discardPendingVideo: (game: GameId) => void;
   setHistoryOpen: (open: boolean) => void;
   loadHistory: (game: GameId) => Promise<void>;
+  resetNavForStudyStart: () => void;
   undo: (batch: HistoryBatch) => Promise<void>;
   undoById: (game: GameId, batchId: string) => Promise<void>;
   restageHistoryBatch: (batch: HistoryBatch) => Promise<void>;
@@ -170,7 +171,7 @@ interface AppState {
   sendChat: (game: GameId, text: string) => Promise<void>;
   cancelRun: (game: GameId) => Promise<void>;
   clearChat: (game: GameId) => Promise<void>;
-  refreshRelevantNow: (game: GameId) => Promise<void>;
+  refreshRelevantNow: (game: GameId, auto?: boolean) => Promise<void>;
   dismissCard: (game: GameId, settingId: string, reason?: string) => Promise<void>;
   markDiscoverChecked: (game: GameId, checkId: string) => Promise<void>;
   revisitOnboarding: (game: GameId) => Promise<void>;
@@ -227,7 +228,14 @@ function defaultNav(catalog: Catalog): NavState {
   return { tabId: tab.id, subtabId: sub.id };
 }
 
+/** A study attempt starts every participant on the same surface: the game's first menu tab and its first sub-tab. */
+function canonicalStartNav(catalog: Catalog): NavState {
+  const tab = catalog.menu[0];
+  return { tabId: tab.id, subtabId: tab.subtabs[0].id };
+}
+
 let initializing = false;
+const changesInFlight = new Set<string>();
 
 export const useAppStore = create<AppState>((set, get) => ({
   ready: false,
@@ -427,7 +435,17 @@ export const useAppStore = create<AppState>((set, get) => ({
       byId: { ...s.byId, [game]: byId },
       byKey: { ...s.byKey, [game]: byKey },
       states: { ...s.states, [game]: state },
-      nav: s.catalogs[game] ? s.nav : { ...s.nav, [game]: s.nav[game] ?? defaultNav(catalog) },
+      nav: s.catalogs[game] ? s.nav : { ...s.nav, [game]: isStudyAttempt() ? canonicalStartNav(catalog) : s.nav[game] ?? defaultNav(catalog) },
+    }));
+  },
+
+  resetNavForStudyStart: () => {
+    if (!isStudyAttempt()) return;
+    set((s) => ({
+      nav: Object.fromEntries(Object.entries(s.nav).map(([game, nav]) => {
+        const catalog = s.catalogs[game as GameId];
+        return [game, catalog ? canonicalStartNav(catalog) : nav];
+      })) as typeof s.nav,
     }));
   },
 
@@ -441,18 +459,18 @@ export const useAppStore = create<AppState>((set, get) => ({
     const session = get().session;
     if (!session || !sessionAdaptive(session) || !studyWorkspaceActive()) return;
     const [proposals, chat, profile] = await Promise.all([
-      api.proposals(game, "pending"),
-      api.thread(game),
-      api.profile(game),
+      api.proposals(game, "pending", true),
+      api.thread(game, true),
+      api.profile(game, true),
     ]);
     set((s) => ({ proposals: { ...s.proposals, [game]: proposals }, chat: { ...s.chat, [game]: chat }, profile }));
     try {
-      let rn = await api.relevantNow(game);
+      let rn = await api.relevantNow(game, true);
       const anyCardOpen = Object.values(get().openCards).some(Boolean);
       const existingRn = get().relevantNow[game];
       if (!anyCardOpen && rn.updateAvailable) {
         try {
-          rn = await api.refreshRelevantNow(game);
+          rn = await api.refreshRelevantNow(game, true);
         } catch {
           // fall back to current rn if auto-sync fails
         }
@@ -696,6 +714,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       set((s) => ({ pendingVideo: { ...s.pendingVideo, [game]: pending } }));
       return;
     }
+    // The same value for the same setting is already being written (and the state refreshed): a second submit would
+    // reuse the stale revision and fail with 409, so treat it as the same interaction.
+    const writeKey = `${game}|${settingId}|${JSON.stringify(value)}`;
+    if (changesInFlight.has(writeKey)) return;
+    changesInFlight.add(writeKey);
     try {
       const batch = await api.changeSetting(game, settingId, value, state.values[settingId]?.revision);
       if (!batch.noop) {
@@ -706,8 +729,12 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       get().toast("error", errText(err));
     }
-    await get().refreshState(game);
-    await get().refreshAdaptive(game);
+    try {
+      await get().refreshState(game);
+      await get().refreshAdaptive(game);
+    } finally {
+      changesInFlight.delete(writeKey);
+    }
     if (game === "valorant" && settingId.startsWith("val.crosshair.")) void get().loadCrosshairProfiles();
   },
 
@@ -819,8 +846,10 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   setHistoryOpen: (open) => {
     if (open && !sessionHistory(get().session) && !get().experimenterMode) return;
+    const wasOpen = get().historyOpen;
     set({ historyOpen: open });
     const game = get().session?.selectedGame;
+    if (open && !wasOpen) trackStudyEvent("history_drawer_opened", { game });
     if (open && game) void get().loadHistory(game);
   },
 
@@ -1062,9 +1091,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     broadcastSync({ type: "state_changed", game });
   },
 
-  refreshRelevantNow: async (game) => {
+  refreshRelevantNow: async (game, auto = false) => {
     try {
-      const rn = await api.refreshRelevantNow(game);
+      const rn = await api.refreshRelevantNow(game, auto);
       set((s) => ({ relevantNow: { ...s.relevantNow, [game]: rn }, openCards: {} }));
       broadcastSync({ type: "state_changed", game });
     } catch (err) {
@@ -1110,7 +1139,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       const game = get().session?.selectedGame;
       const rn = game ? get().relevantNow[game] : undefined;
       if (!anyOpen && game && rn?.updateAvailable) {
-        void get().refreshRelevantNow(game);
+        void get().refreshRelevantNow(game, true);
       }
     }
   },

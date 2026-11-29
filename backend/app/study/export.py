@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 import io
+import re
 from contextlib import closing
 from datetime import datetime
 
@@ -13,18 +14,22 @@ from .repository import stamp, unpack_snapshot, unpack_unavailability
 from .workspaces import Workspace
 
 CSV_FIELDS = {
-    "attempts": ("attemptId", "studyId", "taskId", "game", "condition", "status", "createdAt", "startedAt",
+    "attempts": ("dataKind", "attemptId", "studyId", "taskId", "game", "condition", "status", "createdAt", "startedAt",
                  "deadlineAt", "finishedAt", "finishReason", "restartReason", "createdBy", "elapsedMs",
                  "dependencyStatus", "sourceAttemptIds", "sourceStatus", "aiPendingMs", "aiPendingWithoutParticipantEventsMs"),
-    "events": ("seq", "event_id", "ts_utc", "study_id", "task_id", "attempt_id", "workspace_id", "client_window_id",
+    "events": ("dataKind", "seq", "event_id", "ts_utc", "study_id", "task_id", "attempt_id", "workspace_id", "client_window_id",
                "game", "condition", "actor", "source", "type", "correlation_id", "setting_id", "before_json",
                "after_json", "payload_json", "client_ts", "client_event_id"),
-    "scores": ("attemptId", "studyId", "taskId", "rubricVersion", "kind", "status", "scored", "reason",
+    "scores": ("dataKind", "attemptId", "studyId", "taskId", "rubricVersion", "kind", "status", "scored", "reason",
                "unavailabilityId", "maxPoints",
                "initialPoints", "finalPoints", "initialPercent", "finalPercent", "pointGain", "initialFullCount",
                "initialPartialCount", "fullCount",
                "partialCount", "success", "sourceStatus", "experimenterAssisted", "method", "methodActor", "criteria", "finalChanges", "protectedSettingViolations",
                "processViolations", "unintendedFinalChanges"),
+    "proposalLedger": ("dataKind", "studyId", "attemptId", "taskId", "workspaceId", "game", "condition", "proposalId", "itemId",
+                       "runId", "proposalSource", "discoverCardId", "settingId", "position", "disposition", "itemStatus",
+                       "statusReason", "proposedValue", "editedValue", "committedValue", "editedButUnchanged", "editCount",
+                       "deselectedAtApply", "appliedBatchId", "changeEventId", "lateAfterFinish", "proposalCreatedAt"),
 }
 
 
@@ -102,6 +107,86 @@ def derived_ai_timing(attempt, runs, events, exported_at):
     }
 
 
+PROPOSAL_ITEM_ROUTE = re.compile(r"^/api/proposals/([^/]+)/items/([^/]+)$")
+PROPOSAL_APPLY_ROUTE = re.compile(r"^/api/proposals/([^/]+)/apply$")
+
+
+def _proposal_activity(events):
+    """Per-item edit counts and, per proposal, the item sets the participant chose in each successful apply."""
+    edits, applies = {}, {}
+    for event in events:
+        if event["source"] not in {"api", "client_auto"} or event["type"] != "api_request":
+            continue
+        payload = loads(event["payload_json"], {})
+        if payload.get("httpStatus") != 200:
+            continue
+        route = payload.get("route", "")
+        if payload.get("method") == "PATCH" and (m := PROPOSAL_ITEM_ROUTE.match(route)):
+            edits[m.group(2)] = edits.get(m.group(2), 0) + 1
+        elif payload.get("method") == "POST" and (m := PROPOSAL_APPLY_ROUTE.match(route)):
+            chosen = (payload.get("body") or {}).get("itemIds")
+            if isinstance(chosen, list):
+                applies.setdefault(m.group(1), []).append(set(chosen))
+    return edits, applies
+
+
+def proposal_ledger(base, tables, events):
+    """Normalized disposition of every proposal item.
+
+    Precedence: late_after_finish, applied (accepted_unchanged or edited_then_accepted, by comparing the committed value
+    with the originally proposed one), explicit reject, deselected (left out of a successful apply), else unresolved_at_finish.
+    An edit back to the proposed value is accepted_unchanged with editedButUnchanged.
+    """
+    edits, applies = _proposal_activity(events)
+    proposals = {p["id"]: p for p in tables["proposals"]}
+    batches = {}
+    for batch in tables["change_batches"]:
+        if batch["proposal_id"]:
+            batches.setdefault(batch["proposal_id"], set()).add(batch["id"])
+    commits = {}
+    for event in sorted(tables["change_events"], key=lambda e: e["change_rowid"]):
+        commits[event["batch_id"], event["setting_id"]] = event
+    rows = []
+    for item in sorted(tables["proposal_items"], key=lambda i: (i["proposal_id"], i["position"])):
+        proposal = proposals.get(item["proposal_id"])
+        if proposal is None:
+            continue
+        proposed = loads(item["proposed_value_json"])
+        edited = loads(item["edited_value_json"]) if item["edited_value_json"] is not None else None
+        commit = None
+        if item["status"] == "applied":
+            found = [commits[b, item["setting_id"]] for b in batches.get(proposal["id"], ())
+                     if (b, item["setting_id"]) in commits]
+            commit = max(found, key=lambda e: e["change_rowid"]) if found else None
+        committed = loads(commit["new_value_json"]) if commit else (edited if edited is not None else proposed)
+        deselected = item["status"] != "applied" and any(item["id"] not in chosen for chosen in applies.get(proposal["id"], ()))
+        if proposal["late_after_finish"]:
+            disposition = "late_after_finish"
+        elif item["status"] == "applied":
+            disposition = "accepted_unchanged" if values_equal(committed, proposed) else "edited_then_accepted"
+        elif item["status"] == "rejected":
+            disposition = "rejected"
+        elif deselected:
+            disposition = "deselected"
+        else:
+            disposition = "unresolved_at_finish"
+        count = edits.get(item["id"], 0)
+        card = (loads(proposal["plan_json"], {}) or {}).get("discoverCard") or {}
+        rows.append({
+            **base, "proposalId": proposal["id"], "itemId": item["id"], "runId": proposal["run_id"],
+            "proposalSource": proposal["source"], "discoverCardId": card.get("cardId"), "settingId": item["setting_id"],
+            "position": item["position"], "disposition": disposition, "itemStatus": item["status"],
+            "statusReason": item["status_reason"], "proposedValue": proposed, "editedValue": edited,
+            "committedValue": committed if item["status"] == "applied" else None,
+            "editedButUnchanged": bool(count and edited is None and item["status"] == "applied"
+                                       and values_equal(committed, proposed)),
+            "editCount": count, "deselectedAtApply": deselected,
+            "appliedBatchId": commit["batch_id"] if commit else None, "changeEventId": commit["id"] if commit else None,
+            "lateAfterFinish": bool(proposal["late_after_finish"]), "proposalCreatedAt": proposal["created_at"],
+        })
+    return rows
+
+
 def _workspace_tables(manager, workspace, finished_at, proposal_cursor=None):
     services = manager.services(workspace)
     tables = {}
@@ -162,7 +247,7 @@ def export_study(manager, study_id):
     for assessment in assessments:
         assessment["responses"] = loads(assessment.pop("responses_json"))
 
-    attempt_views, dependencies, databases, validation = [], {}, {}, {}
+    attempt_views, dependencies, databases, validation, ledger = [], {}, {}, {}, []
     proposal_cursors = {
         event["attempt_id"]: loads(event["payload_json"]).get("proposalRowIdAtFinish")
         for event in events if event["source"] == "lifecycle" and event["type"] == "attempt_finished"
@@ -175,6 +260,10 @@ def export_study(manager, study_id):
         attempt_id = workspace.id
         tables = _workspace_tables(manager, workspace, attempt["finished_at"], proposal_cursors.get(attempt_id))
         databases[attempt_id] = tables
+        ledger.extend(proposal_ledger(
+            {"dataKind": study["data_kind"], "studyId": study_id, "attemptId": attempt_id, "taskId": attempt["task_id"],
+             "workspaceId": attempt_id, "game": attempt["game"], "condition": attempt["condition"]},
+            tables, [e for e in events if e["attempt_id"] == attempt_id]))
         dependencies[attempt_id] = loads(attempt["dependency_json"])
         view = manager.attempt_view(attempt, experimenter=True)
         view.pop("serverNow")
@@ -191,19 +280,27 @@ def export_study(manager, study_id):
 
     manifest = loads(study["manifest_json"])
     current = manager.manifest()
-    manifest.update(format="gameplan-study", exportVersion="v1", exportedAt=at, gitCommitAtExport=current["gitCommit"],
+    manifest.update(format="gameplan-study", exportVersion="v1", exportedAt=at, dataKind=study["data_kind"],
+                    gitCommitAtExport=current["gitCommit"], buildSourceAtExport=current["buildSource"],
                     definitionHashesAtExport=current["definitionHashes"])
     free_workspace = Workspace(study_id)
     free_path = manager.root / study_id / "study-free.db"
+    free_tables = _workspace_tables(manager, free_workspace, None) if free_path.is_file() else None
+    if free_tables:
+        # Free Exploration has no finish, so a pending item is "unresolved" as of the export.
+        ledger.extend(proposal_ledger(
+            {"dataKind": study["data_kind"], "studyId": study_id, "attemptId": None, "taskId": None,
+             "workspaceId": free_workspace.id, "game": None, "condition": None},
+            free_tables, [e for e in events if e["workspace_id"] == free_workspace.id]))
     return {
         "manifest": manifest, "protocol": manager.protocol,
         "study": {"studyId": study_id, "participantId": study["participant_id"],
                   "protocolVersion": study["protocol_version"], "createdAt": study["created_at"],
-                  "freeWorkspaceId": free_workspace.id},
+                  "dataKind": study["data_kind"], "freeWorkspaceId": free_workspace.id},
         "attempts": attempt_views, "dependencies": dependencies, "snapshots": snapshots, "scores": scores,
         "unavailableTasks": unavailability,
         "events": events, "attemptDatabases": databases, "notes": notes, "assessments": assessments,
-        "freeWorkspaceDatabase": _workspace_tables(manager, free_workspace, None) if free_path.is_file() else None,
+        "freeWorkspaceDatabase": free_tables, "proposalLedger": ledger,
         "validation": {"reconstruction": validation},
     }
 
@@ -211,7 +308,8 @@ def export_study(manager, study_id):
 def export_csv(export, table):
     from ..domain.db import dumps
 
-    rows = export[table]
+    kind = export["study"]["dataKind"]
+    rows = [{**row, "dataKind": kind} for row in export[table]]
     if table == "attempts":
         rows = [
             {**row, **row["aiTiming"], "dependencyStatus": export["dependencies"][row["attemptId"]]["status"],

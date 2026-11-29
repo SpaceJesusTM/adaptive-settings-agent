@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS studies (
     participant_id TEXT NOT NULL,
     protocol_version TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    manifest_json TEXT NOT NULL
+    manifest_json TEXT NOT NULL,
+    data_kind TEXT NOT NULL DEFAULT 'participant'
+        CHECK (data_kind IN ('participant','simulated_rehearsal','developer'))
 );
 CREATE TABLE IF NOT EXISTS attempts (
     attempt_id TEXT PRIMARY KEY,
@@ -106,6 +108,9 @@ PRAGMA user_version = 2;
 """
 
 
+DATA_KINDS = ("participant", "simulated_rehearsal", "developer")
+
+
 def clock() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -147,6 +152,9 @@ class StudyRepository:
         self.path = path
         with self.connect() as conn:
             conn.executescript(SCHEMA)
+            # Studies created before `dataKind` existed read as participant data; the experimenter can tell from the notes.
+            if "data_kind" not in {r["name"] for r in conn.execute("PRAGMA table_info(studies)")}:
+                conn.execute("ALTER TABLE studies ADD COLUMN data_kind TEXT NOT NULL DEFAULT 'participant'")
 
     @contextmanager
     def connect(self, *, write=False):

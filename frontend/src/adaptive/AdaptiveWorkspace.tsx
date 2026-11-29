@@ -702,10 +702,30 @@ export function AdaptiveWorkspace({
   const { height, separator } = useDockResize(isOpen && mode === "docked");
   const reviewVisible = isOpen && activeTab === "changes";
   const wasReviewVisible = useRef(false);
+  // Set by the workspace's own tab and Open buttons; a tray that shows up without one (a restored layout, a staging
+  // side effect) is logged as automatic so a zero-item "visible" row is not counted as participant effort.
+  const userOpenedTray = useRef(false);
   useEffect(() => {
-    if (reviewVisible && !wasReviewVisible.current) trackStudyEvent("review_tray_opened", { game, mode, pendingCount });
+    if (reviewVisible && !wasReviewVisible.current) {
+      const byUser = userOpenedTray.current;
+      trackStudyEvent("review_tray_opened", { game, mode, pendingCount, trigger: byUser ? "user" : "auto" },
+        byUser ? {} : { initiator: "auto" });
+    }
+    userOpenedTray.current = false;
     wasReviewVisible.current = reviewVisible;
   }, [reviewVisible, game, mode, pendingCount]);
+  // Exposure, not attention: log the badge each time its count changes while it is on screen, even with the workspace collapsed.
+  const loggedBadgeCounts = useRef(new Set<string>());
+  useEffect(() => {
+    if (!relevant || discoverCount === 0) return;
+    const key = `${game}:${mode}:${discoverCount}`;
+    if (loggedBadgeCounts.current.has(key)) return;
+    loggedBadgeCounts.current.add(key);
+    trackStudyEvent("discover_badge_visible", {
+      game, mode, count: discoverCount, unseenCount: unseenDiscoverCount, dotVisible: unseenDiscoverCount > 0,
+      workspace: isOpen ? "open" : "collapsed", activeTab: isOpen ? activeTab : null,
+    });
+  }, [relevant, game, mode, discoverCount, unseenDiscoverCount, isOpen, activeTab]);
 
   const popOut = () => {
     const ok = popOutWorkspace(game);
@@ -727,6 +747,7 @@ export function AdaptiveWorkspace({
             aria-selected={isOpen && activeTab === "changes"}
             className={`aw-tab ${isOpen && activeTab === "changes" ? "is-active" : ""}`}
             onClick={() => {
+              userOpenedTray.current = !reviewVisible;
               setTab("changes");
               if (!isOpen) setOpen(true);
             }}
@@ -783,7 +804,10 @@ export function AdaptiveWorkspace({
                 className="btn btn-small"
                 aria-expanded={isOpen}
                 aria-label={isOpen ? "Collapse Workspace" : "Expand Workspace"}
-                onClick={() => setOpen(!isOpen)}
+                onClick={() => {
+                  userOpenedTray.current = !isOpen;
+                  setOpen(!isOpen);
+                }}
               >
                 {isOpen ? "▾ Hide" : "▴ Open"}
               </button>

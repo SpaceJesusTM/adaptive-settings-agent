@@ -11,6 +11,8 @@ interface StudyEvent {
   payload: Record<string, unknown>;
   settingId?: string;
   correlationId?: string;
+  /** "auto": recorded as system activity (not a participant gesture), so effort counts can exclude it. */
+  initiator?: "auto";
 }
 
 type Actor = "participant" | "experimenter";
@@ -75,7 +77,7 @@ function schedule(delay = 350) {
 export function trackStudyEvent(
   type: string,
   payload: Record<string, unknown> = {},
-  ids: { settingId?: string; correlationId?: string } = {},
+  ids: { settingId?: string; correlationId?: string; initiator?: "auto" } = {},
 ) {
   const workspace = load();
   if (!workspace || !enabled) return;
