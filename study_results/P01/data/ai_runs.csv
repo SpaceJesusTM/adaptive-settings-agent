@@ -1,0 +1,12 @@
+task,run_id,started_at,status,latency_ms,route,model_calls,input_tokens,output_tokens,goal_excerpt,proposal_ids
+B1,run_712f79a23b2b,2026-11-30T00:40:04.144+00:00,succeeded,10979,legacy_model,2,3120,1206,I just installed CS2; configure everything for competitive FPS and clarity.,"[""prop_5eebf661828b""]"
+B1,run_866196a7ad3e,2026-11-30T00:46:11.580+00:00,succeeded,21,rules_cross_game,0,0,0,review my movement and utility binds and see if the match my valorant settings,[]
+B1,run_20f64aabc608,2026-11-30T00:48:35.459+00:00,succeeded,2973,legacy_model,1,1850,102,explain to me the details of game mode eq,[]
+B1,run_3d896a7a7b8d,2026-11-30T00:48:58.344+00:00,succeeded,2804,legacy_model,1,1854,134,is there a competitive advantage to changing the settings,[]
+B2,run_e1b0e612388f,2026-11-30T00:53:28.629+00:00,succeeded,6852,legacy_model,1,2859,672,Imagine you are playing competitively and want the highest practical frame rate and responsive gameplay while keeping en,"[""prop_6365311daa1a""]"
+B2,run_7d6115565499,2026-11-30T00:54:55.632+00:00,succeeded,3246,legacy_model,1,2144,131,where are the rest of the graphics settings. do they not affect frame rate,[]
+B2,run_38e8dc43d97c,2026-11-30T00:55:55.716+00:00,succeeded,2649,legacy_model,1,1593,90,find me the shadow stuff,[]
+B3,run_fae86afcc962,2026-11-30T00:57:13.658+00:00,succeeded,16,rules_fast_path,0,0,0,Make the following four changes while keeping the rest of your configuration unchanged: (1) enable rotating radar; (2) s,"[""prop_956ec67cf976""]"
+FREE,run_2c949cd67951,2026-11-30T00:59:41.028+00:00,succeeded,2746,legacy_model,1,1313,110,"What does multisampling anti-aliasing do, and what is a downside of increasing it?",[]
+FREE,run_27b90c2ed887,2026-11-30T01:00:23.824+00:00,succeeded,2681,legacy_model,1,1713,101,"What does Shader Detail affect, and why might you lower it?",[]
+FREE,run_77133550073a,2026-11-30T01:03:55.336+00:00,succeeded,2623,legacy_model,1,1456,70,take me to show network problems,[]

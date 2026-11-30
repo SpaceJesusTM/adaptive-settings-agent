@@ -1,0 +1,9 @@
+task,attempt_id,condition,status,elapsed_s,score_initial,score_final,score_max,recovery_method,ai_runs,ai_pending_s,user_chat_turns,committed_changes,menu_navigations,searches,participant_events
+A1,attempt_96388dd91a73,baseline,completed,265.916,,,,,0,0.0,0,52,30,0,86
+A2,attempt_bb22691eceec,baseline,completed,65.999,2,8,8,,0,0.0,0,8,3,0,14
+A3,attempt_547729b32c42,baseline,completed,28.314,0,4,4,,0,0.0,0,4,5,0,12
+A4,attempt_5e3f6dffb699,baseline,completed,21.174,0,1,1,manual,0,0.0,0,2,2,0,6
+B1,attempt_9754180629d5,adaptive,completed,1255.526,,,,,4,16.817,4,87,22,0,261
+B2,attempt_91e5c2d3a424,adaptive,completed,193.357,2,7,8,,3,12.776,3,10,20,0,42
+B3,attempt_82187d8921b1,adaptive,completed,55.815,0,4,4,,1,0.022,1,4,1,0,31
+B4,attempt_970006ecc6ff,adaptive,completed,14.942,0,1,1,undo,0,0.0,0,2,0,0,11
