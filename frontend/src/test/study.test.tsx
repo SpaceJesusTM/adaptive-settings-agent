@@ -30,6 +30,10 @@ function mockFlow(initial: Attempt["status"], capMs: number | null = 60_000) {
   });
   const fetchMock = vi.fn(async (path: string, options: RequestInit) => {
     if (path.endsWith("/protocol")) return Response.json({ version: "v1", tasks: [task] });
+    if (path === "/api/study/studies") return Response.json([]);
+    if (path === "/api/study/studies/study-test") {
+      return Response.json({ studyId: base.studyId, participantId: "TEST", tasks: [{ ...task, attempts: [state()] }] });
+    }
     if (path.endsWith("/start")) {
       status = "in_progress";
       return Response.json(state());

@@ -2,7 +2,7 @@
 
   python scripts/smoke_check.py                 # toolchain, catalogues, DB, Ollama + exact model tag
   python scripts/smoke_check.py --backend       # also check a running backend (BACKEND_PORT)
-  python scripts/smoke_check.py --real-model    # also run ONE tiny real structured-output request
+  python scripts/smoke_check.py --real-model    # run one tiny real request and warm the configured model
 
 Exit code 0 when all required checks pass. Optional checks are reported but do not fail the run.
 """
@@ -108,13 +108,18 @@ def main() -> int:
         try:
             t0 = time.perf_counter()
             out = http_json(f"{base}/api/chat", {
-                "model": model, "stream": False, "think": False, "options": {"temperature": 0},
+                "model": model, "stream": False, "think": settings.ollama_think,
+                "keep_alive": settings.ollama_keep_alive,
+                "options": {"temperature": 0, "num_ctx": settings.ollama_num_ctx},
                 "format": {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
                 "messages": [{"role": "user", "content": "Return JSON with ok=true."}]},
                 timeout=settings.ollama_timeout_s)
             content = json.loads(out["message"]["content"])
+            load_duration = out.get("load_duration")
+            load = f", load={load_duration / 1e9:.2f}s" if isinstance(load_duration, (int, float)) else ""
             record("OK" if content.get("ok") is True else "FAIL", "Real structured-output request",
-                   f"{(time.perf_counter() - t0):.1f}s, eval_count={out.get('eval_count')}")
+                   f"{(time.perf_counter() - t0):.1f}s{load}, eval_count={out.get('eval_count')}, "
+                   f"keep_alive={settings.ollama_keep_alive}, num_ctx={settings.ollama_num_ctx}")
         except Exception as exc:  # noqa: BLE001
             record("FAIL", "Real structured-output request", repr(exc))
 
